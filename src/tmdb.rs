@@ -818,7 +818,11 @@ pub async fn enrich_season(state: &AppState, item: &str) -> Result<bool> {
             }
         })
         .await?;
-    if provider_id(state, &series).await?.is_none() && !enrich_series(state, &series).await? {
+    if provider_id(state, &series).await?.is_none()
+        && !enrich_series(state, &series)
+            .await
+            .map_err(|Error(status, message)| Error(status, format!("Series {series}: {message}")))?
+    {
         return Ok(false);
     }
     let provider = provider_id(state, &series)
@@ -838,13 +842,19 @@ pub async fn enrich_tv_parents(state: &AppState, season: &str) -> Result<()> {
     Ok(())
 }
 pub async fn enrich_episode(state: &AppState, item: &str, _raw_name: &str) -> Result<bool> {
+    fetch_episode_metadata(state, item, true).await
+}
+
+async fn fetch_episode_metadata(state: &AppState, item: &str, fetch_parents: bool) -> Result<bool> {
     let reference = state.db.call({let item=item.to_owned();move |c| Ok(c.query_row(
         "SELECT e.parent_id,e.index_number,e.parent_index_number,s.parent_id FROM items e JOIN items s ON s.id=e.parent_id WHERE e.id=?1",[item],
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?))).optional()?)}).await?;
     let Some((season, episode, number, series)) = reference else {
         return Ok(false);
     };
-    enrich_tv_parents(state, &season).await?;
+    if fetch_parents {
+        enrich_tv_parents(state, &season).await?;
+    }
     let Some(provider) = provider_id(state, &series).await? else {
         return Ok(false);
     };
@@ -854,6 +864,42 @@ pub async fn enrich_episode(state: &AppState, item: &str, _raw_name: &str) -> Re
     )
     .await?;
     store_tv(state, item, data).await
+}
+
+/// Metadata is optional during indexing. Count and log errors without
+/// returning them to the scanner or retrying a failed season from the episode.
+pub(crate) async fn enrich_scan_item(
+    state: &AppState,
+    id: &str,
+    name: &str,
+    kind: &str,
+    season: Option<&str>,
+    needs_metadata: bool,
+) -> u64 {
+    if !state.provider_configured("tmdb") {
+        return 0;
+    }
+    let mut failures = 0;
+    if let Some(season_id) = season
+        && let Err(error) = enrich_tv_parents(state, season_id).await
+    {
+        tracing::warn!(%season_id, episode = %name, status = %error.0, %error,
+            "TMDb series or season lookup failed");
+        failures += 1;
+    }
+    if needs_metadata {
+        let result = match kind {
+            "Movie" => enrich_movie(state, id, name).await,
+            "Episode" => fetch_episode_metadata(state, id, false).await.map(|_| ()),
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
+            tracing::warn!(item_id = %id, title = %name, item_type = %kind,
+                status = %error.0, %error, "TMDb metadata lookup failed");
+            failures += 1;
+        }
+    }
+    failures
 }
 
 /// Shared implementation for scan enrichment and the manual refresh endpoint.

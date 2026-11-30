@@ -1941,6 +1941,8 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
     let movie = s.item().await;
     let root = s.dir.path().join("tv");
     std::fs::create_dir_all(&root).unwrap();
+    // The mock returns 404 for episode 1. Keep it indexed and continue enrichment.
+    std::fs::write(root.join("Example.Show.S01E01.mp4"), b"episode").unwrap();
     std::fs::write(root.join("Example.Show.S01E02.mp4"), b"episode").unwrap();
     s.call(
         "POST",
@@ -1967,7 +1969,8 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
     )
     .unwrap();
     let status = s.scan().await;
-    assert_eq!(status["MetadataFailures"], 0, "{status}");
+    assert_eq!(status["State"], "Completed", "{status}");
+    assert_eq!(status["MetadataFailures"], 1, "{status}");
     assert_eq!(status["Removed"], 1, "{status}");
     let movies = s.call("GET", "/Items?IncludeItemTypes=Movie", None).await.1;
     assert_eq!(movies["TotalRecordCount"], 1);
@@ -1988,11 +1991,17 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
             .0,
         StatusCode::OK
     );
-    let episode = s
+    let episodes = s
         .call("GET", "/Items?IncludeItemTypes=Episode", None)
         .await
-        .1["Items"][0]
-        .clone();
+        .1;
+    assert_eq!(episodes["TotalRecordCount"], 2);
+    let episode = episodes["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["IndexNumber"] == 2)
+        .unwrap();
     assert_eq!(episode["Name"], "The Second Chapter");
     assert_eq!(episode["TmdbId"], "102");
     assert_eq!(episode["SeriesTmdbId"], "100");

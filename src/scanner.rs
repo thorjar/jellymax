@@ -279,28 +279,13 @@ async fn scan(state: &AppState) -> Result<()> {
                 Ok(c.query_row("SELECT id FROM items WHERE path=?1", [&insert_path], |r| r.get::<_,String>(0))?)
             }).await?;
             state.scan_status.write().await.scanned += 1;
-            if state.provider_configured("tmdb")
-                && let Some((ref season, _, _)) = hierarchy
-                && let Err(error) = crate::tmdb::enrich_tv_parents(state, season).await
-            {
-                tracing::warn!(%error,"TV parent metadata enrichment failed");
-                state.scan_status.write().await.metadata_failures += 1;
-            }
-            if needs_metadata {
-                let result = if item_type == "Episode" {
-                    crate::tmdb::enrich_episode(state, &item_id, &candidate.name).await
-                } else {
-                    crate::tmdb::enrich_movie(state, &item_id, &candidate.name)
-                        .await
-                        .map(|_| false)
-                };
-                match result {
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::warn!(%error,"TMDb enrichment failed");
-                        state.scan_status.write().await.metadata_failures += 1;
-                    }
-                }
+            let failures = crate::tmdb::enrich_scan_item(
+                state, &item_id, &candidate.name, item_type,
+                hierarchy.as_ref().map(|(season, _, _)| season.as_str()),
+                needs_metadata,
+            ).await;
+            if failures > 0 {
+                state.scan_status.write().await.metadata_failures += failures;
             }
         }
         walker.await.map_err(Error::internal)?;
