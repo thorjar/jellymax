@@ -2,6 +2,11 @@ name: Build native installers
 
 on:
   workflow_dispatch:
+    inputs:
+      macos_release_tag:
+        description: Existing Jellymax release tag to rebuild for macOS only
+        type: string
+        required: false
   push:
     tags:
       - jellymax-v*
@@ -12,9 +17,20 @@ permissions:
 jobs:
   macos:
     needs: windows
-    runs-on: macos-14
+    if: ${{ !cancelled() && (needs.windows.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.macos_release_tag != '' && needs.windows.result == 'skipped')) }}
+    runs-on: macos-15
     steps:
+      - name: Verify requested release
+        if: inputs.macos_release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.macos_release_tag }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^jellymax-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.macos_release_tag && format('refs/tags/{0}', inputs.macos_release_tag) || github.sha }}
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -51,13 +67,15 @@ jobs:
             dist/Jellymax-macOS-arm64.dmg
             dist/Jellymax-macOS-arm64.dmg.sha256
       - uses: softprops/action-gh-release@v3
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || inputs.macos_release_tag != ''
         with:
+          tag_name: ${{ inputs.macos_release_tag || github.ref_name }}
           files: |
             dist/Jellymax-macOS-arm64.dmg
             dist/Jellymax-macOS-arm64.dmg.sha256
 
   windows:
+    if: github.event_name != 'workflow_dispatch' || inputs.macos_release_tag == ''
     runs-on: windows-2022
     env:
       WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
