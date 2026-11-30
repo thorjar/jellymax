@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   macos:
+    needs: windows
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v7
@@ -145,6 +146,22 @@ jobs:
             Get-Content C:\ProgramData\Jellymax\logs\server.log -Tail 80 -ErrorAction SilentlyContinue
             Get-Content C:\ProgramData\Jellymax\logs\server-error.log -Tail 80 -ErrorAction SilentlyContinue
             throw "Installed Jellymax service is unhealthy"
+          }
+          $server = "http://127.0.0.1:8097"
+          $password = [Guid]::NewGuid().ToString("N")
+          Invoke-RestMethod "$server/System/Setup" -Method Post -ContentType application/json -Body (@{ Name = "smoke-admin"; Password = $password } | ConvertTo-Json) | Out-Null
+          $session = Invoke-RestMethod "$server/Users/AuthenticateByName" -Method Post -ContentType application/json -Body (@{ Username = "smoke-admin"; Pw = $password } | ConvertTo-Json)
+          $headers = @{ "X-Emby-Token" = $session.AccessToken }
+          $locations = Invoke-RestMethod "$server/Library/Paths?Roots=true" -Headers $headers
+          $fixed = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq "Fixed" -and $_.IsReady })
+          if ($locations.Path -or $fixed.Count -eq 0) { throw "Expected the drive listing" }
+          foreach ($drive in $fixed) {
+            $root = $drive.RootDirectory.FullName
+            if ($root -notin $locations.Directories.Path) { throw "Drive missing from service listing: $root" }
+            $encoded = [Uri]::EscapeDataString($root)
+            $listing = Invoke-RestMethod "$server/Library/Paths?Path=$encoded" -Headers $headers
+            if (-not $listing.Path -or -not $listing.Path.EndsWith($root)) { throw "Cannot browse drive: $root" }
+            Write-Host "Enumerated and browsed $root through the installed service"
           }
           $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  Jellymax-Windows-x64.exe" | Set-Content dist/Jellymax-Windows-x64.exe.sha256 -Encoding ascii

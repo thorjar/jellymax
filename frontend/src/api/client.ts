@@ -238,6 +238,7 @@ export const api = {
   listDirectories: (path?: string) => {
     const query = new URLSearchParams();
     if (path) query.set("Path", path);
+    else query.set("Roots", "true");
     const qs = query.toString();
     return request<DirectoryListing>(`/Library/Paths${qs ? `?${qs}` : ""}`);
   },

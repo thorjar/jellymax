@@ -14,7 +14,8 @@ services:
       # Change the host path; a single folder may contain all your media.
       - /srv/media:/media:ro
       # Add more mounts if needed, with distinct container paths.
-      # - /mnt/usb1:/media-usb1:ro
+      # - /mnt/usb1:/media/external:ro
+      # - "D:/Media:/media/drive-d:ro" # Windows Docker Desktop
     tmpfs:
       - /data/transcodes:size=${JELLYMAX_TRANSCODE_TMPFS_BYTES:-268435456},mode=0700,uid=10001,gid=10001
     security_opt:

@@ -86,12 +86,15 @@ pub async fn create_library(
     }
     let path = tokio::fs::canonicalize(&input.locations[0])
         .await
-        .map_err(|_| Error::bad("Library directory does not exist"))?;
+        .map_err(|_| Error::bad("Library directory does not exist or Jellymax cannot access it"))?;
     let metadata = tokio::fs::metadata(&path).await?;
     let root_identity = crate::scanner::root_identity(&metadata);
     if !metadata.is_dir() {
         return Err(Error::bad("Library location must be a directory"));
     }
+    let _ = tokio::fs::read_dir(&path)
+        .await
+        .map_err(|_| Error::bad("Jellymax cannot read the library directory"))?;
     let path = path
         .to_str()
         .ok_or_else(|| Error::bad("Library path must be UTF-8"))?
@@ -155,20 +158,31 @@ pub async fn delete_library(
 #[serde(rename_all = "PascalCase")]
 pub struct PathsQuery {
     pub path: Option<String>,
+    #[serde(default)]
+    pub roots: bool,
 }
 /// Admin-only filesystem navigation for the frontend media-folder picker.
-/// Lists the subdirectories of a server-side path (default no path = the
-/// server's current working directory, like other relative library roots).
+/// Roots=true lists filesystem entry points. The default remains the working directory.
 /// Only directory names and paths are disclosed to the trusted administrator.
 pub async fn directories(auth: Auth, Query(query): Query<PathsQuery>) -> Result<Json<Value>> {
     auth.admin()?;
+    if query.roots {
+        let roots = filesystem_roots().await;
+        return Ok(Json(json!({
+            "Path": null,
+            "Parent": null,
+            "Directories": roots.into_iter()
+                .map(|(name, path)| json!({"Name": name, "Path": path}))
+                .collect::<Vec<_>>(),
+        })));
+    }
     let requested = query
         .path
         .filter(|path| !path.trim().is_empty())
         .unwrap_or_else(|| ".".to_owned());
     let base = tokio::fs::canonicalize(&requested)
         .await
-        .map_err(|_| Error::bad("Directory does not exist"))?;
+        .map_err(|_| Error::bad("Directory does not exist or Jellymax cannot access it"))?;
     let metadata = tokio::fs::metadata(&base)
         .await
         .map_err(|_| Error::bad("Directory does not exist"))?;
@@ -187,8 +201,7 @@ pub async fn directories(auth: Auth, Query(query): Query<PathsQuery>) -> Result<
         let path = entry.path();
         if !tokio::fs::metadata(&path)
             .await
-            .map_err(Error::internal)?
-            .is_dir()
+            .is_ok_and(|metadata| metadata.is_dir())
         {
             continue;
         }
@@ -215,6 +228,37 @@ pub async fn directories(auth: Auth, Query(query): Query<PathsQuery>) -> Result<
             .map(|(name, path)| json!({"Name": name, "Path": path}))
             .collect::<Vec<Value>>(),
     })))
+}
+
+#[cfg(windows)]
+async fn filesystem_roots() -> Vec<(String, String)> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalDrives() -> u32;
+    }
+    // SAFETY: GetLogicalDrives has no arguments and returns a bitmask.
+    let drives = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|index| drives & (1u32 << index) != 0)
+        .map(|index| {
+            let root = format!("{}:\\", char::from(b'A' + index));
+            (root.clone(), root)
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+async fn filesystem_roots() -> Vec<(String, String)> {
+    let mut roots = vec![("Filesystem (/)".to_owned(), "/".to_owned())];
+    for path in ["/media", "/Volumes", "/mnt"] {
+        if tokio::fs::metadata(path)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            roots.push((path.to_owned(), path.to_owned()));
+        }
+    }
+    roots
 }
 
 #[derive(Default, Deserialize)]

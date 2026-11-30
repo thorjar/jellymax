@@ -21,6 +21,7 @@ export function DirectoryPicker({ open, onClose, onSelect }: DirectoryPickerProp
 
   const load = useCallback(async (path?: string) => {
     setLoading(true);
+    setCurrent(null);
     setError(null);
     try {
       const listing = await api.listDirectories(path);
@@ -69,11 +70,14 @@ export function DirectoryPicker({ open, onClose, onSelect }: DirectoryPickerProp
         </header>
         <div className="flex-1 overflow-y-auto px-5 py-4">
           <p className="muted text-sm">
-            Folders are read on the machine running the jellymax server.
+            Browse folders Jellymax can read on the server. In Docker, use the container path for each media mount.
           </p>
+          <button type="button" className="btn mt-3" disabled={loading} onClick={() => void load()}>
+            Drives and locations
+          </button>
           <div className="mt-3 truncate rounded-lg border border-edge bg-surface-raised
             px-3 py-2 font-mono text-xs text-ink-muted" title={current ?? ""}>
-            {current ?? "Loading…"}
+            {current ?? (loading ? "Loading…" : "Server locations")}
           </div>
           {error ? (
             <div className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2
@@ -122,7 +126,7 @@ export function DirectoryPicker({ open, onClose, onSelect }: DirectoryPickerProp
           <button type="button" className="btn" onClick={onClose}>
             Cancel
           </button>
-          <button type="button" className="btn btn-primary" disabled={!current}
+          <button type="button" className="btn btn-primary" disabled={loading || !current}
             onClick={() => current && onSelect(current)}>
             Use this folder
           </button>

@@ -1743,6 +1743,11 @@ async fn directory_browser_is_admin_only_and_lists_subdirectories() {
     let (status, listing) = s.call("GET", "/Library/Paths", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(listing["Path"].is_string());
+    let (status, roots) = s.call("GET", "/Library/Paths?Roots=true", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(roots["Path"].is_null());
+    assert!(roots["Parent"].is_null());
+    assert!(!roots["Directories"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]

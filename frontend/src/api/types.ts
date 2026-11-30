@@ -178,7 +178,7 @@ export interface DirectoryChild {
 }
 
 export interface DirectoryListing {
-  Path?: string;
+  Path?: string | null;
   Parent?: string | null;
   Directories: DirectoryChild[];
 }
