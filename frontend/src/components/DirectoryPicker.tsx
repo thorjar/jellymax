@@ -5,7 +5,6 @@ import { Spinner } from "./Spinner";
 
 interface DirectoryPickerProps {
   open: boolean;
-  savedFolders: string[];
   onClose: () => void;
   onSelect: (path: string) => void;
 }
@@ -19,11 +18,10 @@ function displayPath(path: string): string {
 // The media folder lives on the machine running the backend, so the browser
 // cannot pick it with <input type="file">. This dialog walks the server's
 // filesystem through the admin-only /Library/Paths endpoint.
-export function DirectoryPicker({ open, savedFolders, onClose, onSelect }: DirectoryPickerProps) {
+export function DirectoryPicker({ open, onClose, onSelect }: DirectoryPickerProps) {
   const [current, setCurrent] = useState<string | null>(null);
   const [parent, setParent] = useState<string | null>(null);
   const [directories, setDirectories] = useState<DirectoryChild[]>([]);
-  const [locations, setLocations] = useState<DirectoryChild[]>([]);
   const [manualPath, setManualPath] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -38,7 +36,6 @@ export function DirectoryPicker({ open, savedFolders, onClose, onSelect }: Direc
       setManualPath(listing.Path ? displayPath(listing.Path) : "");
       setParent(listing.Parent ?? null);
       setDirectories(listing.Directories);
-      if (!path && !listing.Path) setLocations(listing.Directories);
     } catch (e) {
       setDirectories([]);
       setParent(null);
@@ -54,18 +51,12 @@ export function DirectoryPicker({ open, savedFolders, onClose, onSelect }: Direc
       setCurrent(null);
       setParent(null);
       setDirectories([]);
-      setLocations([]);
       setManualPath("");
       void load();
     }
   }, [open, load]);
 
   if (!open) return null;
-  const shortcuts = new Map(locations.map(location => [displayPath(location.Path), location]));
-  for (const folder of savedFolders) {
-    const name = displayPath(folder);
-    if (!shortcuts.has(name)) shortcuts.set(name, { Name: name, Path: folder });
-  }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4"
@@ -90,18 +81,6 @@ export function DirectoryPicker({ open, savedFolders, onClose, onSelect }: Direc
           <p className="muted text-sm">
             Browse folders Jellymax can read on the server. In Docker, use the container path for each media mount.
           </p>
-          <button type="button" className="btn mt-3" disabled={loading} onClick={() => void load()}>
-            Drives and locations
-          </button>
-          {shortcuts.size > 0 && (
-            <select className="input mt-2" aria-label="Switch drive or location"
-              value="" disabled={loading} onChange={event => void load(event.target.value)}>
-              <option value="" disabled>Switch drive or location…</option>
-              {Array.from(shortcuts.values()).map(location => (
-                <option key={location.Path} value={location.Path}>{displayPath(location.Name)}</option>
-              ))}
-            </select>
-          )}
           <form className="mt-3 flex gap-2" onSubmit={event => {
             event.preventDefault();
             if (!loading && manualPath.trim()) void load(manualPath.trim());

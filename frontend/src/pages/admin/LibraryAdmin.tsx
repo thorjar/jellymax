@@ -181,8 +181,6 @@ export function LibraryAdmin() {
 
       <DirectoryPicker
         open={pickerOpen}
-        savedFolders={(libraries ?? []).filter(library => !library.IsRemote)
-          .flatMap(library => library.Locations)}
         onClose={() => setPickerOpen(false)}
         onSelect={(path) => {
           setLocation(path);
