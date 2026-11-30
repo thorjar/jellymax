@@ -250,16 +250,22 @@ async fn scan(state: &AppState) -> Result<()> {
             let generation = scan_id.clone();
             let item_type = match kind.as_str() {
                 "music" => "Audio",
-                "tvshows" => "Episode",
+                "tvshows" if hierarchy.is_some() => "Episode",
+                "tvshows" => "Video",
                 "movies" => "Movie",
                 _ => "Video",
             };
             // Movies and TV episodes without TMDb data are enriched during the
             // scan when a key is configured. Items that already have data are
             // left untouched.
-            let needs_metadata = matches!(item_type, "Movie" | "Episode")
-                && state.provider_configured("tmdb")
-                && !matches!(previous, Some((_, _, _, _, Some(_))));
+            let needs_metadata = state.provider_configured("tmdb")
+            && match item_type {
+                "Movie" => true,
+                "Episode" => hierarchy.is_some(),
+                _ => false,
+            }
+            && !matches!(previous, Some((_, _, _, _, Some(_))));
+
             let (parent, season, episode) = hierarchy
                 .clone()
                 .map(|h| (Some(h.0), Some(h.1), Some(h.2)))
@@ -446,6 +452,112 @@ pub fn root_identity(metadata: &std::fs::Metadata) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EpisodeHierarchy {
+    series: String,
+    season: u32,
+    episode: u32,
+}
+
+fn clean_series_name(name: &str) -> String {
+    name.replace(['.', '_'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_owned()
+}
+
+fn parse_season_folder(name: &str) -> Option<u32> {
+    static SEASON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:specials?|0{1,2}|(?:season|series|s)[\s._-]*([0-9]{1,3}))$").unwrap()
+    });
+    let captures = SEASON.captures(name.trim())?;
+    match captures.get(1) {
+        Some(number) => number.as_str().parse().ok(),
+        None => Some(0),
+    }
+}
+
+fn parse_episode_number(name: &str) -> Option<u32> {
+    static EPISODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:^([0-9]{1,3})|(?:^|[\s._\-\[(])(?:episode|ep|e)[\s._-]*([0-9]{1,3}))(?:$|[\s._\-\])])",
+        ).unwrap()
+    });
+    let captures = EPISODE.captures(name.trim())?;
+    captures.get(1).or_else(|| captures.get(2))?.as_str().parse().ok()
+}
+
+fn detect_episode_hierarchy(
+    root: &std::path::Path,
+    path: &std::path::Path,
+) -> Option<EpisodeHierarchy> {
+    let relative = path.strip_prefix(root).ok()?;
+
+    let stem = path.file_stem()?.to_str()?;
+
+    let directories: Vec<String> = relative
+        .parent()?
+        .components()
+        .filter_map(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .map(str::to_owned)
+        })
+        .collect();
+
+    // Prefer the first directory below the library root as the series.
+    let directory_series = directories
+        .first()
+        .filter(|name| parse_season_folder(name).is_none())
+        .map(|name| clean_series_name(name))
+        .filter(|name| !name.is_empty());
+
+    // Find the season directory, if present.
+    let directory_season = directories
+        .iter()
+        .rev()
+        .find_map(|name| parse_season_folder(name));
+
+    // First try the existing filename parser.
+    if let Some(reference) = crate::tmdb::parse_episode(stem) {
+        return Some(EpisodeHierarchy {
+            series: directory_series.unwrap_or(reference.show),
+            season: reference.season,
+            episode: reference.episode,
+        });
+    }
+
+    // Try parsing a filename such as S01E01 using the directory name.
+    if let Some(series) = directory_series.as_ref() {
+        let combined = format!("{series} {stem}");
+
+        if let Some(reference) = crate::tmdb::parse_episode(&combined) {
+            return Some(EpisodeHierarchy {
+                series: series.clone(),
+                season: reference.season,
+                episode: reference.episode,
+            });
+        }
+    }
+
+    if let (Some(series), Some(season), Some(episode)) = (
+        directory_series,
+        directory_season,
+        parse_episode_number(stem),
+    ) {
+        return Some(EpisodeHierarchy {
+            series,
+            season,
+            episode,
+        });
+    }
+
+    None
+}
+
 pub(crate) async fn ensure_hierarchy(
     state: &AppState,
     library: &str,
@@ -453,45 +565,162 @@ pub(crate) async fn ensure_hierarchy(
     path: &str,
     generation: &str,
 ) -> Result<Option<(String, u32, u32)>> {
+    let root = std::path::Path::new(root);
     let path = std::path::Path::new(path);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    let folder = path
-        .strip_prefix(root)
-        .ok()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.components().next())
-        .and_then(|p| p.as_os_str().to_str())
-        .unwrap_or_else(|| {
-            std::path::Path::new(root)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Unknown series")
-        });
-    let Some(reference) = crate::tmdb::parse_episode(stem)
-        .or_else(|| crate::tmdb::parse_episode(&format!("{folder} {stem}")))
-    else {
+
+    let Some(reference) = detect_episode_hierarchy(root, path) else {
+        tracing::debug!(
+            path = %path.display(),
+            "Could not determine television hierarchy"
+        );
+
         return Ok(None);
     };
+
     let library = library.to_owned();
     let generation = generation.to_owned();
+
+    let series_name = reference.series;
     let season = reference.season;
     let episode = reference.episode;
-    let parent = state.db.call(move |c| {
-        let tx = c.transaction()?;
-        let series_path = format!("series://{}/{}",library,hex::encode(reference.show.to_lowercase().as_bytes()));
-        tx.execute("INSERT INTO items(id,library_id,path,name,kind,container,size,modified,scan_id) VALUES (?1,?2,?3,?4,'Series','',0,0,?5)
-            ON CONFLICT(path) DO UPDATE SET scan_id=excluded.scan_id", params![id(),library,series_path,reference.show,generation])?;
-        let series: String = tx.query_row("SELECT id FROM items WHERE path=?1",[&series_path],|r|r.get(0))?;
-        let season_path = format!("{series_path}/season/{season}");
-        let name = if season == 0 { "Specials".into() } else {format!("Season {season}")};
-        tx.execute("INSERT INTO items(id,library_id,path,name,kind,container,size,modified,scan_id,parent_id,index_number)
-            VALUES (?1,?2,?3,?4,'Season','',0,0,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET scan_id=excluded.scan_id",
-            params![id(),library,season_path,name,generation,series,season])?;
-        let parent = tx.query_row("SELECT id FROM items WHERE path=?1",[season_path],|r|r.get::<_,String>(0))?;
-        tx.commit()?; Ok(parent)
-    }).await?;
+
+    let parent = state
+        .db
+        .call(move |connection| {
+            let transaction = connection.transaction()?;
+
+            let series_key = series_name.to_lowercase();
+
+            let series_path = format!(
+                "series://{}/{}",
+                library,
+                hex::encode(series_key.as_bytes())
+            );
+
+            transaction.execute(
+                "INSERT INTO items(
+                    id,
+                    library_id,
+                    path,
+                    name,
+                    kind,
+                    container,
+                    size,
+                    modified,
+                    scan_id
+                )
+                VALUES (
+                    ?1, ?2, ?3, ?4,
+                    'Series', '', 0, 0, ?5
+                )
+                ON CONFLICT(path)
+                DO UPDATE SET
+                    scan_id = excluded.scan_id",
+                params![
+                    id(),
+                    library,
+                    series_path,
+                    series_name,
+                    generation
+                ],
+            )?;
+
+            let series_id: String = transaction.query_row(
+                "SELECT id FROM items WHERE path=?1",
+                [&series_path],
+                |row| row.get(0),
+            )?;
+
+            let season_path = format!(
+                "{series_path}/season/{season}"
+            );
+
+            let season_name = if season == 0 {
+                "Specials".to_owned()
+            } else {
+                format!("Season {season}")
+            };
+
+            transaction.execute(
+                "INSERT INTO items(
+                    id,
+                    library_id,
+                    path,
+                    name,
+                    kind,
+                    container,
+                    size,
+                    modified,
+                    scan_id,
+                    parent_id,
+                    index_number
+                )
+                VALUES (
+                    ?1, ?2, ?3, ?4,
+                    'Season', '', 0, 0,
+                    ?5, ?6, ?7
+                )
+                ON CONFLICT(path)
+                DO UPDATE SET
+                    scan_id = excluded.scan_id,
+                    parent_id = excluded.parent_id,
+                    index_number = excluded.index_number",
+                params![
+                    id(),
+                    library,
+                    season_path,
+                    season_name,
+                    generation,
+                    series_id,
+                    season
+                ],
+            )?;
+
+            let season_id: String = transaction.query_row(
+                "SELECT id FROM items WHERE path=?1",
+                [&season_path],
+                |row| row.get(0),
+            )?;
+
+            transaction.commit()?;
+
+            Ok(season_id)
+        })
+        .await?;
+
     Ok(Some((parent, season, episode)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_episode_hierarchy_from_naming_patterns() {
+        let root = std::path::Path::new("/media/tv");
+        for (series, folder, file, season, episode) in [
+            ("Example Show", "Season 01", "Example Show S01E01.mkv", 1, 1),
+            ("Second Show", "Series_2", "S02E03.mkv", 2, 3),
+            ("Third Show", "Season-3", "04.mkv", 3, 4),
+            ("Fourth Show", "Season04", "Bonus [Episode_05].mkv", 4, 5),
+            ("Another Show", "Season 00", "Episode 01 - Bonus.mkv", 0, 1),
+            ("Sample Show", "Season 0", "S00E01.mkv", 0, 1),
+            ("Bonus Show", "00", "01.mkv", 0, 1),
+            ("Final Show", "Specials", "Extra - Ep.02.mkv", 0, 2),
+        ] {
+            let path = root.join(series).join(folder).join(file);
+            let result = detect_episode_hierarchy(root, &path).unwrap();
+            assert_eq!((result.series.as_str(), result.season, result.episode), (series, season, episode));
+        }
+    }
+
+    #[test]
+    fn ignores_titles_and_release_tags_without_episode_markers() {
+        let root = std::path::Path::new("/media/tv");
+        for file in ["Unknown.mkv", "Extra.1080p.mkv", "2024 Special.mkv", "720p.mkv"] {
+            let path = root.join("Example Show").join("Specials").join(file);
+            assert!(detect_episode_hierarchy(root, &path).is_none());
+        }
+        assert_eq!(parse_season_folder("Season 2 of Life"), None);
+    }
 }
