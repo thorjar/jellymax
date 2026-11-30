@@ -5,17 +5,26 @@ import { Spinner } from "./Spinner";
 
 interface DirectoryPickerProps {
   open: boolean;
+  savedFolders: string[];
   onClose: () => void;
   onSelect: (path: string) => void;
+}
+
+function displayPath(path: string): string {
+  if (path.startsWith(String.raw`\\?\UNC` + "\\")) return "\\\\" + path.slice(8);
+  if (/^\\\\\?\\[A-Za-z]:\\/.test(path)) return path.slice(4);
+  return path;
 }
 
 // The media folder lives on the machine running the backend, so the browser
 // cannot pick it with <input type="file">. This dialog walks the server's
 // filesystem through the admin-only /Library/Paths endpoint.
-export function DirectoryPicker({ open, onClose, onSelect }: DirectoryPickerProps) {
+export function DirectoryPicker({ open, savedFolders, onClose, onSelect }: DirectoryPickerProps) {
   const [current, setCurrent] = useState<string | null>(null);
   const [parent, setParent] = useState<string | null>(null);
   const [directories, setDirectories] = useState<DirectoryChild[]>([]);
+  const [locations, setLocations] = useState<DirectoryChild[]>([]);
+  const [manualPath, setManualPath] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -26,8 +35,10 @@ export function DirectoryPicker({ open, onClose, onSelect }: DirectoryPickerProp
     try {
       const listing = await api.listDirectories(path);
       setCurrent(listing.Path ?? null);
+      setManualPath(listing.Path ? displayPath(listing.Path) : "");
       setParent(listing.Parent ?? null);
       setDirectories(listing.Directories);
+      if (!path && !listing.Path) setLocations(listing.Directories);
     } catch (e) {
       setDirectories([]);
       setParent(null);
@@ -43,11 +54,18 @@ export function DirectoryPicker({ open, onClose, onSelect }: DirectoryPickerProp
       setCurrent(null);
       setParent(null);
       setDirectories([]);
+      setLocations([]);
+      setManualPath("");
       void load();
     }
   }, [open, load]);
 
   if (!open) return null;
+  const shortcuts = new Map(locations.map(location => [displayPath(location.Path), location]));
+  for (const folder of savedFolders) {
+    const name = displayPath(folder);
+    if (!shortcuts.has(name)) shortcuts.set(name, { Name: name, Path: folder });
+  }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4"
@@ -75,10 +93,25 @@ export function DirectoryPicker({ open, onClose, onSelect }: DirectoryPickerProp
           <button type="button" className="btn mt-3" disabled={loading} onClick={() => void load()}>
             Drives and locations
           </button>
-          <div className="mt-3 truncate rounded-lg border border-edge bg-surface-raised
-            px-3 py-2 font-mono text-xs text-ink-muted" title={current ?? ""}>
-            {current ?? (loading ? "Loading…" : "Server locations")}
-          </div>
+          {shortcuts.size > 0 && (
+            <select className="input mt-2" aria-label="Switch drive or location"
+              value="" disabled={loading} onChange={event => void load(event.target.value)}>
+              <option value="" disabled>Switch drive or location…</option>
+              {Array.from(shortcuts.values()).map(location => (
+                <option key={location.Path} value={location.Path}>{displayPath(location.Name)}</option>
+              ))}
+            </select>
+          )}
+          <form className="mt-3 flex gap-2" onSubmit={event => {
+            event.preventDefault();
+            if (!loading && manualPath.trim()) void load(manualPath.trim());
+          }}>
+            <input className="input min-w-0 flex-1 font-mono text-xs" aria-label="Server folder path"
+              placeholder={loading ? "Loading…" : "Enter a server folder path"} value={manualPath}
+              disabled={loading} title={current ? displayPath(current) : undefined}
+              onChange={event => setManualPath(event.target.value)} />
+            <button type="submit" className="btn" disabled={loading || !manualPath.trim()}>Go</button>
+          </form>
           {error ? (
             <div className="mt-3 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2
               text-sm text-danger" role="alert">
