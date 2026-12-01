@@ -1928,8 +1928,15 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
             "/tv/100/alternative_titles"=>json!({"id":100,"results":[{"title":"Example Show UK"}]}),
             "/tv/100"=>json!({"id":100,"name":"Example Show","first_air_date":"2021-01-01","overview":"Series description","genres":[{"id":18,"name":"Drama"}],"poster_path":"/show.jpg","backdrop_path":"/show-wide.jpg",
                 "seasons":[{"season_number":2,"episode_count":10},{"season_number":0,"episode_count":7},{"season_number":1,"episode_count":180}]}),
-            "/tv/100/season/1"=>json!({"id":101,"name":"Season One","air_date":"2021-01-01","overview":"Season description","poster_path":"/season.jpg"}),
-            "/tv/100/season/2"=>json!({"id":201,"name":"Season Two"}),
+            "/tv/100/season/1"=>json!({"id":101,"name":"Season One","air_date":"2021-01-01","overview":"Season description","poster_path":"/season.jpg",
+                "padding":"x".repeat(1024*1024),
+                "episodes":[{"id":102,"name":"The Second Chapter","episode_number":2}]}),
+            "/tv/100/season/0"=>json!({"id":99,"episodes":[{"id":98,"name":"Example Show: A Celebration","episode_number":1}]}),
+            "/tv/100/season/2"=>json!({"id":201,"name":"Season Two","episodes":[
+                {"id":204,"name":"Absolute Episode","episode_number":4},
+                {"id":205,"name":"Colony No. 1 (2)","episode_number":5},
+                {"id":206,"name":"Colony No. 1 (3)","episode_number":6}
+            ]}),
             "/tv/100/season/2/episode/4"=>json!({"id":204,"name":"Absolute Episode"}),
             "/tv/100/season/1/episode/2"=>json!({"id":102,"name":"The Second Chapter","air_date":"2021-01-08","overview":"Episode description","vote_average":9.0,"still_path":"/still.jpg"}),
             _=>return axum::response::IntoResponse::into_response(StatusCode::NOT_FOUND),
@@ -1950,6 +1957,9 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
     // The mock returns 404 for episode 1. Keep it indexed and continue enrichment.
     std::fs::write(show_folder.join("Example.Show.S01E01.720p.HVEC.mp4"), b"episode").unwrap();
     std::fs::write(show_folder.join("Example Show S01 E02 720p HVEC.mp4"), b"episode").unwrap();
+    std::fs::write(show_folder.join("Example Show S01E03 The Second Chapter Part2 720p.mp4"), b"split episode").unwrap();
+    std::fs::write(show_folder.join("Example Show S01E07 Colony No 1-Part 3 - 2160p HDR.mp4"), b"alternate order").unwrap();
+    std::fs::write(show_folder.join("Example Show S01E00 A Celebration.mp4"), b"special").unwrap();
     std::fs::write(show_folder.join("Example Show UK (2021-) 184.mp4"), b"absolute episode").unwrap();
     s.call(
         "POST",
@@ -2003,7 +2013,16 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
         .call("GET", "/Items?IncludeItemTypes=Episode", None)
         .await
         .1;
-    assert_eq!(episodes["TotalRecordCount"], 3);
+    assert_eq!(episodes["TotalRecordCount"], 6);
+    assert!(episodes["Items"].as_array().unwrap().iter().any(|item| {
+        item["IndexNumber"] == 7 && item["ParentIndexNumber"] == 1 && item["TmdbId"] == "206"
+    }));
+    assert!(episodes["Items"].as_array().unwrap().iter().any(|item| {
+        item["IndexNumber"] == 3 && item["ParentIndexNumber"] == 1 && item["TmdbId"] == "102"
+    }));
+    assert!(episodes["Items"].as_array().unwrap().iter().any(|item| {
+        item["IndexNumber"] == 0 && item["TmdbId"] == "98"
+    }));
     assert!(episodes["Items"].as_array().unwrap().iter().any(|item| {
         item["IndexNumber"] == 4 && item["ParentIndexNumber"] == 2 && item["TmdbId"] == "204"
     }));

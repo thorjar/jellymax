@@ -613,6 +613,7 @@ async fn sync_store(state: &AppState, store_id: String) -> Result<usize> {
     let mut objects = backend.list(prefix.as_ref());
     let mut count = 0usize;
     let mut absolute_orders = crate::scanner::AbsoluteOrders::new();
+    let mut episode_catalog = crate::tmdb::EpisodeCatalog::default();
     while let Some(object) = objects.next().await {
         let object = object.map_err(|e| {
             Error(
@@ -714,6 +715,7 @@ async fn sync_store(state: &AppState, store_id: String) -> Result<usize> {
             item_type,
             hierarchy.as_ref().map(|(season, _, _)| season.as_str()),
             needs_metadata,
+            &mut episode_catalog,
         )
         .await;
         count += 1;

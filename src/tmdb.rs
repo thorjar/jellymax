@@ -356,6 +356,10 @@ pub async fn download_backdrop(
 /// bounded runtime, bounded output, non-zero exits and oversized bodies are
 /// all treated as failures.
 async fn curl_text(url: &str) -> Option<String> {
+    curl_text_bounded(url, MAX_OUTPUT).await
+}
+
+async fn curl_text_bounded(url: &str, limit: u64) -> Option<String> {
     let mut child = Command::new(CURL)
         .args([
             "-sSfL",
@@ -379,11 +383,12 @@ async fn curl_text(url: &str) -> Option<String> {
         async move {
             let mut bytes = Vec::new();
             stdout
-                .take(MAX_OUTPUT + 1)
+                .take(limit + 1)
                 .read_to_end(&mut bytes)
                 .await
                 .ok()?;
-            if bytes.len() as u64 > MAX_OUTPUT {
+            if bytes.len() as u64 > limit {
+                tracing::warn!(limit, "TMDb response exceeded size limit");
                 return None;
             }
             if !child.wait().await.ok()?.success() {
@@ -743,7 +748,12 @@ async fn tv_details(state: &AppState, path: &str) -> Result<Value> {
         percent_encode(&key),
         percent_encode(&state.tmdb.language)
     );
-    let body = curl_text(&url).await.ok_or_else(|| {
+    let limit = if path.split('/').count() == 3 && path.contains("/season/") {
+        8 * MAX_OUTPUT
+    } else {
+        MAX_OUTPUT
+    };
+    let body = curl_text_bounded(&url, limit).await.ok_or_else(|| {
         Error(
             StatusCode::BAD_GATEWAY,
             "TMDb details request failed".into(),
@@ -975,14 +985,85 @@ async fn enrich_tv_parents(state: &AppState, season: &str, episode_name: Option<
     Ok(corrected)
 }
 pub async fn enrich_episode(state: &AppState, item: &str, raw_name: &str) -> Result<bool> {
-    fetch_episode_metadata(state, item, Some(raw_name)).await
+    fetch_episode_metadata(state, item, Some(raw_name), &mut EpisodeCatalog::default()).await
 }
 
-async fn fetch_episode_metadata(state: &AppState, item: &str, episode_name: Option<&str>) -> Result<bool> {
+pub(crate) type EpisodeCatalog = std::collections::HashMap<String, Vec<Value>>;
+
+fn episode_part_key(title: &str) -> (String, Option<u32>) {
+    static PART: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(?:[\s._-]+(?:part|pt)[\s._-]*([0-9]+)|\s*\(([0-9]+)\))$").unwrap()
+    });
+    let title = title.trim();
+    if let Some(captures) = PART.captures(title) {
+        let part = captures.get(1).or_else(|| captures.get(2))
+            .and_then(|part| part.as_str().parse().ok());
+        return (normalize_title(&title[..captures.get(0).unwrap().start()]), part);
+    }
+    (normalize_title(title), None)
+}
+
+async fn cross_season_episode(
+    state: &AppState,
+    catalog: &mut EpisodeCatalog,
+    provider: &str,
+    series: &str,
+    title: &str,
+) -> Result<Option<Value>> {
+    if !catalog.contains_key(provider) {
+        let details = tv_details(state, provider).await?;
+        let Some(seasons) = details["seasons"].as_array() else {
+            return Ok(None);
+        };
+        let mut episodes = Vec::new();
+        for season in seasons.iter().filter_map(|season| season["season_number"].as_u64()) {
+            let mut data = tv_details(state, &format!("{provider}/season/{season}")).await?;
+            if let Some(entries) = data["episodes"].as_array_mut() {
+                for mut episode in entries.drain(..) {
+                    if let Some(fields) = episode.as_object_mut() {
+                        fields.retain(|key, _| matches!(key.as_str(),
+                            "id" | "name" | "overview" | "air_date" | "vote_average" | "still_path"));
+                    }
+                    episodes.push(episode);
+                }
+            }
+        }
+        catalog.insert(provider.to_owned(), episodes);
+    }
+    let (title, part) = episode_part_key(title);
+    let with_series = format!("{}{title}", normalize_title(series));
+    let mut matches = catalog[provider].iter().filter(|episode| {
+        episode["name"].as_str().is_some_and(|name| {
+            let (candidate, candidate_part) = episode_part_key(name);
+            (candidate == title || candidate == with_series) && candidate_part == part
+        })
+    });
+    let first = matches.next();
+    Ok(first.filter(|_| matches.next().is_none()).cloned())
+}
+
+fn numbered_episode_title(name: &str) -> Option<String> {
+    static MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:s[0-9]{1,3}\s*e[0-9]{1,3}|[0-9]{1,3}x[0-9]{1,3})\b").unwrap()
+    });
+    let cleaned = clean_title(name);
+    let marker = MARKER.find(&cleaned)?;
+    let title = strip_release_suffix(cleaned[marker.end()..].trim());
+    (!title.is_empty()).then_some(title)
+}
+
+fn episode_title_key(title: &str) -> String {
+    static PART: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\s+(?:part|pt)\s*[0-9]+$").unwrap()
+    });
+    normalize_title(&PART.replace(&clean_title(title), ""))
+}
+
+async fn fetch_episode_metadata(state: &AppState, item: &str, episode_name: Option<&str>, catalog: &mut EpisodeCatalog) -> Result<bool> {
     let reference = state.db.call({let item=item.to_owned();move |c| Ok(c.query_row(
-        "SELECT e.parent_id,e.index_number,e.parent_index_number,s.parent_id FROM items e JOIN items s ON s.id=e.parent_id WHERE e.id=?1",[item],
-        |r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?))).optional()?)}).await?;
-    let Some((season, episode, number, series)) = reference else {
+        "SELECT e.parent_id,e.index_number,e.parent_index_number,p.id,e.path,p.name FROM items e JOIN items s ON s.id=e.parent_id JOIN items p ON p.id=s.parent_id WHERE e.id=?1",[item],
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?)}).await?;
+    let Some((season, episode, number, series, path, series_name)) = reference else {
         return Ok(false);
     };
     if episode_name.is_some() {
@@ -991,12 +1072,42 @@ async fn fetch_episode_metadata(state: &AppState, item: &str, episode_name: Opti
     let Some(provider) = provider_id(state, &series).await? else {
         return Ok(false);
     };
-    let data = tv_details(
+    let result = tv_details(
         state,
         &format!("{provider}/season/{number}/episode/{episode}"),
     )
-    .await?;
-    store_tv(state, item, data).await
+    .await;
+    let raw = FsPath::new(&path).file_stem().and_then(|stem| stem.to_str());
+    if let Some(title) = raw.and_then(numbered_episode_title) {
+        let fallback_season = if episode == 0 { 0 } else { number };
+        let key = episode_title_key(&title);
+        let with_series = format!("{}{key}", normalize_title(&series_name));
+        let explicit_part = key != normalize_title(&title);
+        if !key.is_empty() && (result.is_err() || explicit_part)
+            && let Ok(details) = tv_details(state, &format!("{provider}/season/{fallback_season}")).await
+        {
+            let mut matches = details["episodes"].as_array().into_iter().flatten().filter(|candidate| {
+                candidate["name"].as_str().is_some_and(|name| {
+                    if episode_part_key(name).1.is_some() {
+                        return episode_part_key(name) == episode_part_key(&title);
+                    }
+                    let candidate = episode_title_key(name);
+                    candidate == key || candidate == with_series
+                })
+            });
+            if let Some(candidate) = matches.next()
+                && matches.next().is_none()
+            {
+                return store_tv(state, item, candidate.clone()).await;
+            }
+        }
+        if result.is_err()
+            && let Some(candidate) = cross_season_episode(state, catalog, &provider, &series_name, &title).await?
+        {
+            return store_tv(state, item, candidate).await;
+        }
+    }
+    store_tv(state, item, result?).await
 }
 
 /// Metadata is optional during indexing. Count and log errors without
@@ -1008,6 +1119,7 @@ pub(crate) async fn enrich_scan_item(
     kind: &str,
     season: Option<&str>,
     needs_metadata: bool,
+    catalog: &mut EpisodeCatalog,
 ) -> u64 {
     if !state.provider_configured("tmdb") {
         return 0;
@@ -1027,7 +1139,7 @@ pub(crate) async fn enrich_scan_item(
     if needs_metadata || corrected {
         let result = match kind {
             "Movie" => enrich_movie(state, id, name).await,
-            "Episode" => fetch_episode_metadata(state, id, None).await.map(|_| ()),
+            "Episode" => fetch_episode_metadata(state, id, None, catalog).await.map(|_| ()),
             _ => Ok(()),
         };
         if let Err(error) = result {

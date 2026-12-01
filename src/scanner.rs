@@ -199,6 +199,7 @@ async fn scan(state: &AppState) -> Result<()> {
         });
         let mut complete = true;
         let mut absolute_orders = HashMap::new();
+        let mut episode_catalog = crate::tmdb::EpisodeCatalog::default();
         while let Some(candidate) = receiver.recv().await {
             let candidate = match candidate {
                 Ok(c) => c,
@@ -291,6 +292,7 @@ async fn scan(state: &AppState) -> Result<()> {
                 state, &item_id, &candidate.name, item_type,
                 hierarchy.as_ref().map(|(season, _, _)| season.as_str()),
                 needs_metadata,
+                &mut episode_catalog,
             ).await;
             if failures > 0 {
                 state.scan_status.write().await.metadata_failures += failures;
@@ -337,29 +339,32 @@ async fn reconcile_local_duplicates(state: &AppState, library: &str) -> Result<u
         .call(move |connection| {
             let groups = {
                 let mut statement = connection.prepare(
-                    "SELECT kind,tmdb_id FROM items
+                    "SELECT kind,tmdb_id,CASE WHEN kind='Episode' THEN parent_id END,
+                            CASE WHEN kind='Episode' THEN index_number END FROM items
                      WHERE library_id=?1 AND remote_server_id IS NULL
                        AND kind IN ('Movie','Episode') AND tmdb_id IS NOT NULL
-                     GROUP BY kind,tmdb_id HAVING COUNT(*)>1",
+                     GROUP BY 1,2,3,4 HAVING COUNT(*)>1",
                 )?;
                 statement
                     .query_map([&library], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?, row.get::<_, Option<i64>>(3)?))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?
             };
             let transaction = connection.transaction()?;
             let mut removed = 0;
-            for (kind, provider) in groups {
+            for (kind, provider, parent, episode) in groups {
                 let candidates = {
                     let mut statement = transaction.prepare(
                         "SELECT id FROM items
                          WHERE library_id=?1 AND kind=?2 AND tmdb_id=?3
+                           AND (?2!='Episode' OR (parent_id IS ?4 AND index_number IS ?5))
                            AND remote_server_id IS NULL
                          ORDER BY runtime_ticks IS NOT NULL DESC,size DESC,modified DESC,id",
                     )?;
                     statement
-                        .query_map(params![library, kind, provider], |row| {
+                    .query_map(params![library, kind, provider, parent, episode], |row| {
                             row.get::<_, String>(0)
                         })?
                         .collect::<std::result::Result<Vec<_>, _>>()?
