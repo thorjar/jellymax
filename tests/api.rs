@@ -1924,8 +1924,11 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
             "/search/movie"=>json!({"results":[{"id":42,"title":"Example Movie","release_date":"2020-01-01","overview":"Movie description","genre_ids":[18],"vote_average":8.0,"poster_path":"/movie.jpg","backdrop_path":"/movie-wide.jpg"}]}),
             "/genre/movie/list"=>json!({"genres":[{"id":18,"name":"Drama"}]}),
             "/search/tv"=>json!({"results":[{"id":100,"name":"Example Show","first_air_date":"2021-01-01"}]}),
-            "/tv/100"=>json!({"id":100,"name":"Example Show","first_air_date":"2021-01-01","overview":"Series description","genres":[{"id":18,"name":"Drama"}],"poster_path":"/show.jpg","backdrop_path":"/show-wide.jpg"}),
+            "/tv/100"=>json!({"id":100,"name":"Example Show","first_air_date":"2021-01-01","overview":"Series description","genres":[{"id":18,"name":"Drama"}],"poster_path":"/show.jpg","backdrop_path":"/show-wide.jpg",
+                "seasons":[{"season_number":2,"episode_count":10},{"season_number":0,"episode_count":7},{"season_number":1,"episode_count":180}]}),
             "/tv/100/season/1"=>json!({"id":101,"name":"Season One","air_date":"2021-01-01","overview":"Season description","poster_path":"/season.jpg"}),
+            "/tv/100/season/2"=>json!({"id":201,"name":"Season Two"}),
+            "/tv/100/season/2/episode/4"=>json!({"id":204,"name":"Absolute Episode"}),
             "/tv/100/season/1/episode/2"=>json!({"id":102,"name":"The Second Chapter","air_date":"2021-01-08","overview":"Episode description","vote_average":9.0,"still_path":"/still.jpg"}),
             _=>return axum::response::IntoResponse::into_response(StatusCode::NOT_FOUND),
         };
@@ -1942,8 +1945,9 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
     let root = s.dir.path().join("tv");
     std::fs::create_dir_all(&root).unwrap();
     // The mock returns 404 for episode 1. Keep it indexed and continue enrichment.
-    std::fs::write(root.join("Example.Show.S01E01.mp4"), b"episode").unwrap();
-    std::fs::write(root.join("Example.Show.S01E02.mp4"), b"episode").unwrap();
+    std::fs::write(root.join("Example.Show.S01E01.720p.HVEC.mp4"), b"episode").unwrap();
+    std::fs::write(root.join("Example Show S01 E02 720p HVEC.mp4"), b"episode").unwrap();
+    std::fs::write(root.join("Example Show 184.mp4"), b"absolute episode").unwrap();
     s.call(
         "POST",
         "/Library/VirtualFolders",
@@ -1995,7 +1999,13 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
         .call("GET", "/Items?IncludeItemTypes=Episode", None)
         .await
         .1;
-    assert_eq!(episodes["TotalRecordCount"], 2);
+    assert_eq!(episodes["TotalRecordCount"], 3);
+    assert!(episodes["Items"].as_array().unwrap().iter().any(|item| {
+        item["IndexNumber"] == 4 && item["ParentIndexNumber"] == 2 && item["TmdbId"] == "204"
+    }));
+    assert!(episodes["Items"].as_array().unwrap().iter().any(|item| {
+        item["IndexNumber"] == 1 && item["ParentIndexNumber"] == 1 && item["TmdbId"].is_null()
+    }));
     let episode = episodes["Items"]
         .as_array()
         .unwrap()

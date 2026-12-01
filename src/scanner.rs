@@ -8,6 +8,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     time::{Duration, UNIX_EPOCH},
 };
@@ -197,6 +198,7 @@ async fn scan(state: &AppState) -> Result<()> {
             }
         });
         let mut complete = true;
+        let mut absolute_orders = HashMap::new();
         while let Some(candidate) = receiver.recv().await {
             let candidate = match candidate {
                 Ok(c) => c,
@@ -242,7 +244,7 @@ async fn scan(state: &AppState) -> Result<()> {
                 }
             };
             let hierarchy = if kind == "tvshows" {
-                ensure_hierarchy(state, &library, &root, &candidate.path, &scan_id).await?
+                ensure_hierarchy(state, &library, &root, &candidate.path, &scan_id, &mut absolute_orders).await?
             } else {
                 None
             };
@@ -543,10 +545,11 @@ fn detect_episode_hierarchy(
         }
     }
 
+    let titled_number = parse_titled_episode_number(stem);
     if let (Some(series), Some(season), Some(episode)) = (
         directory_series,
         directory_season,
-        parse_episode_number(stem),
+        parse_episode_number(stem).or_else(|| titled_number.map(|(_, episode)| episode)),
     ) {
         return Some(EpisodeHierarchy {
             series,
@@ -558,17 +561,80 @@ fn detect_episode_hierarchy(
     None
 }
 
+fn parse_titled_episode_number(stem: &str) -> Option<(&str, u32)> {
+    static NUMBER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(.+?)[\s._-]+([0-9]{1,3})$").unwrap()
+    });
+    let captures = NUMBER.captures(stem.trim())?;
+    let episode = captures[2].parse().ok()?;
+    (episode > 0).then(|| (captures.get(1).unwrap().as_str(), episode))
+}
+
+pub(crate) type AbsoluteOrders = HashMap<String, Vec<(u32, u32)>>;
+
+fn absolute_episode(order: &[(u32, u32)], mut number: u32) -> Option<(u32, u32)> {
+    for &(season, count) in order {
+        if number <= count {
+            return Some((season, number));
+        }
+        number -= count;
+    }
+    None
+}
+
 pub(crate) async fn ensure_hierarchy(
     state: &AppState,
     library: &str,
     root: &str,
     path: &str,
     generation: &str,
+    absolute_orders: &mut AbsoluteOrders,
 ) -> Result<Option<(String, u32, u32)>> {
     let root = std::path::Path::new(root);
     let path = std::path::Path::new(path);
 
-    let Some(reference) = detect_episode_hierarchy(root, path) else {
+    let mut reference = detect_episode_hierarchy(root, path);
+    if reference.is_none()
+        && let Some((title, episode)) = path.file_stem().and_then(|s| s.to_str()).and_then(parse_titled_episode_number)
+    {
+        let series = clean_series_name(title);
+        let key = series.to_lowercase();
+        if let std::collections::hash_map::Entry::Vacant(entry) = absolute_orders.entry(key.clone()) {
+            let order = match crate::tmdb::aired_season_counts(state, &series).await {
+                Ok(order) => order,
+                Err(error) => {
+                    tracing::warn!(%series, %error, "TMDb absolute episode lookup failed");
+                    Vec::new()
+                }
+            };
+            entry.insert(order);
+        }
+        reference = absolute_episode(&absolute_orders[&key], episode)
+            .map(|(season, episode)| EpisodeHierarchy { series, season, episode });
+        if reference.is_none() {
+            let file = path.to_string_lossy().into_owned();
+            let existing = state.db.call(move |c| {
+                Ok(c.query_row(
+                    "SELECT parent_id,parent_index_number,index_number FROM items WHERE path=?1 AND kind='Episode' AND parent_id IS NOT NULL",
+                    [file],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?, row.get::<_, u32>(2)?)),
+                ).optional()?)
+            }).await?;
+            if let Some((parent, season, episode)) = existing {
+                let generation = generation.to_owned();
+                let season_id = parent.clone();
+                state.db.call(move |c| {
+                    c.execute(
+                        "UPDATE items SET scan_id=?1 WHERE id=?2 OR id=(SELECT parent_id FROM items WHERE id=?2)",
+                        params![generation, season_id],
+                    )?;
+                    Ok(())
+                }).await?;
+                return Ok(Some((parent, season, episode)));
+            }
+        }
+    }
+    let Some(reference) = reference else {
         tracing::debug!(
             path = %path.display(),
             "Could not determine television hierarchy"

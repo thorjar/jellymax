@@ -612,6 +612,7 @@ async fn sync_store(state: &AppState, store_id: String) -> Result<usize> {
     let prefix = (!config.prefix.is_empty()).then(|| Path::from(config.prefix.clone()));
     let mut objects = backend.list(prefix.as_ref());
     let mut count = 0usize;
+    let mut absolute_orders = crate::scanner::AbsoluteOrders::new();
     while let Some(object) = objects.next().await {
         let object = object.map_err(|e| {
             Error(
@@ -678,6 +679,7 @@ async fn sync_store(state: &AppState, store_id: String) -> Result<usize> {
                 &library_path,
                 &object_path,
                 &generation,
+                &mut absolute_orders,
             )
             .await?
         } else {

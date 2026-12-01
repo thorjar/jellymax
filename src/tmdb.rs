@@ -561,7 +561,7 @@ pub(crate) fn parse_episode(raw: &str) -> Option<EpisodeRef> {
         index == 0 || !chars[index - 1].is_ascii_alphanumeric()
     }
 
-    // "S01E02" / "S1E2": boundary + S + digits + E + digits + boundary.
+    // Accept compact markers and separators normalized to spaces by clean_title.
     for index in 0..upper.len() {
         if upper[index] != 'S' || !boundary(&chars, index) {
             continue;
@@ -572,6 +572,9 @@ pub(crate) fn parse_episode(raw: &str) -> Option<EpisodeRef> {
             cursor += 1;
         }
         let season_len = cursor - season_start;
+        while cursor < upper.len() && upper[cursor].is_whitespace() {
+            cursor += 1;
+        }
         if season_len == 0 || season_len > 3 || cursor >= upper.len() || upper[cursor] != 'E' {
             continue;
         }
@@ -778,6 +781,30 @@ async fn provider_id(state: &AppState, item: &str) -> Result<Option<String>> {
         })
         .await
 }
+pub(crate) async fn aired_season_counts(state: &AppState, name: &str) -> Result<Vec<(u32, u32)>> {
+    if !state.provider_configured("tmdb") {
+        return Ok(Vec::new());
+    }
+    let (title, year) = media_title(name);
+    let hits = search_tv(state, &title).await?;
+    let Some(hit) = best_match(&hits, &title, year) else {
+        return Ok(Vec::new());
+    };
+    let details = tv_details(state, &hit.id.to_string()).await?;
+    let mut order: Vec<_> = details["seasons"].as_array().into_iter().flatten()
+        .filter_map(|season| {
+            let number = u32::try_from(season["season_number"].as_u64()?).ok()?;
+            let count = u32::try_from(season["episode_count"].as_u64()?).ok()?;
+            (number > 0).then_some((number, count))
+        })
+        .collect();
+    order.sort_unstable();
+    if order.iter().enumerate().any(|(index, (season, _))| *season as usize != index + 1) {
+        return Ok(Vec::new());
+    }
+    Ok(order)
+}
+
 pub async fn enrich_series(state: &AppState, item: &str) -> Result<bool> {
     let name = state
         .db
