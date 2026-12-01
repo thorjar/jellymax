@@ -1943,11 +1943,12 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
     // Scan once with metadata disabled: enrichment must later target the existing item ID.
     let movie = s.item().await;
     let root = s.dir.path().join("tv");
-    std::fs::create_dir_all(&root).unwrap();
+    let show_folder = root.join("Example Show UK (2021-)");
+    std::fs::create_dir_all(&show_folder).unwrap();
     // The mock returns 404 for episode 1. Keep it indexed and continue enrichment.
-    std::fs::write(root.join("Example.Show.S01E01.720p.HVEC.mp4"), b"episode").unwrap();
-    std::fs::write(root.join("Example Show S01 E02 720p HVEC.mp4"), b"episode").unwrap();
-    std::fs::write(root.join("Example Show 184.mp4"), b"absolute episode").unwrap();
+    std::fs::write(show_folder.join("Example.Show.S01E01.720p.HVEC.mp4"), b"episode").unwrap();
+    std::fs::write(show_folder.join("Example Show S01 E02 720p HVEC.mp4"), b"episode").unwrap();
+    std::fs::write(show_folder.join("Example Show UK (2021-) 184.mp4"), b"absolute episode").unwrap();
     s.call(
         "POST",
         "/Library/VirtualFolders",
@@ -2046,6 +2047,13 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
                 .exists()
         );
     }
+    let series_id = series.to_owned();
+    let episode_id = eid.to_owned();
+    s.state.db.call(move |c| {
+        c.execute("UPDATE items SET tmdb_id='999',year=2011 WHERE id=?1", [series_id])?;
+        c.execute("UPDATE items SET tmdb_id='998',name='Wrong remake episode' WHERE id=?1", [episode_id])?;
+        Ok(())
+    }).await.unwrap();
     s.scan().await;
     assert_eq!(
         s.call("GET", &format!("/Items/{eid}"), None).await.1["Name"],

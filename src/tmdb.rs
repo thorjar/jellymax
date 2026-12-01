@@ -785,9 +785,7 @@ pub(crate) async fn aired_season_counts(state: &AppState, name: &str) -> Result<
     if !state.provider_configured("tmdb") {
         return Ok(Vec::new());
     }
-    let (title, year) = media_title(name);
-    let hits = search_tv(state, &title).await?;
-    let Some(hit) = best_match(&hits, &title, year) else {
+    let Some(hit) = match_series(state, name).await? else {
         return Ok(Vec::new());
     };
     let details = tv_details(state, &hit.id.to_string()).await?;
@@ -803,6 +801,26 @@ pub(crate) async fn aired_season_counts(state: &AppState, name: &str) -> Result<
         return Ok(Vec::new());
     }
     Ok(order)
+}
+
+async fn match_series(state: &AppState, name: &str) -> Result<Option<SearchHit>> {
+    let (title, year) = media_title(name);
+    let mut hits = search_tv(state, &title).await?;
+    if let Some(year) = year {
+        hits.retain(|hit| hit.release_year() == Some(year));
+    }
+    if let Some(hit) = best_match(&hits, &title, year) {
+        return Ok(Some(hit));
+    }
+    if let Some((base, suffix)) = title.rsplit_once(' ')
+        && matches!(suffix.to_ascii_lowercase().as_str(), "uk" | "us")
+        && year.is_some()
+    {
+        let mut hits = search_tv(state, base).await?;
+        hits.retain(|hit| hit.release_year() == year);
+        return Ok(best_match(&hits, base, year));
+    }
+    Ok(None)
 }
 
 pub async fn enrich_series(state: &AppState, item: &str) -> Result<bool> {
@@ -822,9 +840,7 @@ pub async fn enrich_series(state: &AppState, item: &str) -> Result<bool> {
     let provider = if let Some(provider) = provider_id(state, item).await? {
         provider
     } else {
-        let (title, year) = media_title(&name);
-        let hits = search_tv(state, &title).await?;
-        let Some(hit) = best_match(&hits, &title, year) else {
+        let Some(hit) = match_series(state, &name).await? else {
             return Ok(false);
         };
         hit.id.to_string()
@@ -862,11 +878,48 @@ pub async fn enrich_season(state: &AppState, item: &str) -> Result<bool> {
     )
     .await
 }
-pub async fn enrich_tv_parents(state: &AppState, season: &str) -> Result<()> {
-    if provider_id(state, season).await?.is_none() {
-        enrich_season(state, season).await?;
+pub async fn enrich_tv_parents(state: &AppState, season: &str) -> Result<bool> {
+    let season_key = season.to_owned();
+    let (series, path, year, provider) = state.db.call(move |c| {
+        Ok(c.query_row(
+            "SELECT p.id,p.path,p.year,p.tmdb_id FROM items s JOIN items p ON p.id=s.parent_id WHERE s.id=?1",
+            [season_key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, Option<String>>(3)?)),
+        )?)
+    }).await?;
+    let mut corrected = false;
+    // Synthetic series paths preserve the original folder name after enrichment
+    // replaces the display title with TMDb's canonical name.
+    if let Some((_, encoded)) = path.strip_prefix("series://").and_then(|p| p.rsplit_once('/'))
+        && let Ok(bytes) = hex::decode(encoded)
+        && let Ok(source) = String::from_utf8(bytes)
+        && let Some(expected) = media_title(&source).1
+        && year.is_some_and(|actual| actual != expected)
+        && let Some(hit) = match_series(state, &source).await?
+        && Some(hit.id.to_string()) != provider
+    {
+        let details = tv_details(state, &hit.id.to_string()).await?;
+        if store_tv(state, &series, details).await? {
+            state.db.call(move |c| {
+                c.execute(
+                    "UPDATE items SET tmdb_id=NULL,overview=NULL,rating=NULL,genres='[]',year=NULL
+                     WHERE parent_id=?1 OR parent_id IN (SELECT id FROM items WHERE parent_id=?1)",
+                    [series],
+                )?;
+                Ok(())
+            }).await?;
+            corrected = true;
+        }
     }
-    Ok(())
+    if provider_id(state, season).await?.is_none() {
+        if let Err(error) = enrich_season(state, season).await {
+            if !corrected {
+                return Err(error);
+            }
+            tracing::warn!(season_id = %season, %error, "TMDb season lookup failed after correcting series");
+        }
+    }
+    Ok(corrected)
 }
 pub async fn enrich_episode(state: &AppState, item: &str, _raw_name: &str) -> Result<bool> {
     fetch_episode_metadata(state, item, true).await
@@ -907,14 +960,18 @@ pub(crate) async fn enrich_scan_item(
         return 0;
     }
     let mut failures = 0;
-    if let Some(season_id) = season
-        && let Err(error) = enrich_tv_parents(state, season_id).await
-    {
-        tracing::warn!(%season_id, episode = %name, status = %error.0, %error,
-            "TMDb series or season lookup failed");
-        failures += 1;
+    let mut corrected = false;
+    if let Some(season_id) = season {
+        match enrich_tv_parents(state, season_id).await {
+            Ok(changed) => corrected = changed,
+            Err(error) => {
+                tracing::warn!(%season_id, episode = %name, status = %error.0, %error,
+                    "TMDb series or season lookup failed");
+                failures += 1;
+            }
+        }
     }
-    if needs_metadata {
+    if needs_metadata || corrected {
         let result = match kind {
             "Movie" => enrich_movie(state, id, name).await,
             "Episode" => fetch_episode_metadata(state, id, false).await.map(|_| ()),
