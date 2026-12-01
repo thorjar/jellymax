@@ -401,15 +401,9 @@ async fn curl_text(url: &str) -> Option<String> {
 /// matches and release-year agreement dominate the score.
 fn best_match(hits: &[SearchHit], title: &str, year: Option<i64>) -> Option<SearchHit> {
     let lower_title = title.to_ascii_lowercase();
-    fn normalize(value: &str) -> String {
-        value
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect()
-    }
+    let normalized = normalize_title(title);
     hits.iter()
-        .filter(|hit| normalize(&hit.title) == normalize(title))
+        .filter(|hit| normalize_title(&hit.title) == normalized)
         .max_by_key(|hit| {
             let mut score = 0i64;
             if hit.title.eq_ignore_ascii_case(title) {
@@ -426,6 +420,39 @@ fn best_match(hits: &[SearchHit], title: &str, year: Option<i64>) -> Option<Sear
                 + i64::from(hit.overview.is_some()) * 5
         })
         .cloned()
+}
+
+fn normalize_title(value: &str) -> String {
+    value.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+async fn match_movie_alias(
+    state: &AppState,
+    hits: &[SearchHit],
+    title: &str,
+    year: Option<i64>,
+) -> Result<Option<SearchHit>> {
+    let key = state.provider_key("tmdb").ok_or_else(|| Error::bad("TMDb is not configured"))?;
+    let normalized = normalize_title(title);
+    let mut matched = None;
+    for hit in hits.iter().filter(|hit| year.is_none() || hit.release_year() == year).take(4) {
+        let url = format!("{}/movie/{}/alternative_titles?api_key={}", state.tmdb.api_base, hit.id, percent_encode(&key));
+        let body = curl_text(&url).await.ok_or_else(|| {
+            Error(StatusCode::BAD_GATEWAY, "TMDb alternate title request failed".into())
+        })?;
+        let response: Value = serde_json::from_str(&body).map_err(|_| {
+            Error(StatusCode::BAD_GATEWAY, "Malformed TMDb alternate titles".into())
+        })?;
+        if response["titles"].as_array().into_iter().flatten().any(|alias| {
+            alias["title"].as_str().is_some_and(|value| normalize_title(value) == normalized)
+        }) {
+            if matched.is_some() {
+                return Ok(None);
+            }
+            matched = Some(hit.clone());
+        }
+    }
+    Ok(matched)
 }
 
 /// Split names such as "The Matrix (1999)" or "Coco 2017" into a search
@@ -1002,8 +1029,16 @@ async fn match_and_apply(
     let mut hits = search(state, &title, None).await?;
     let mut matched = best_match(&hits, &title, year);
     if matched.is_none() && year.is_some() {
-        hits = search(state, &title, year).await?;
-        matched = best_match(&hits, &title, year);
+        let year_hits = search(state, &title, year).await?;
+        matched = best_match(&year_hits, &title, year);
+        for hit in year_hits {
+            if !hits.iter().any(|candidate| candidate.id == hit.id) {
+                hits.push(hit);
+            }
+        }
+    }
+    if matched.is_none() {
+        matched = match_movie_alias(state, &hits, &title, year).await?;
     }
     let Some(hit) = matched else {
         tracing::info!(item = %item_id, title = %title, "No TMDb match found");

@@ -1921,7 +1921,8 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
         let path=request.uri().path();
         if path.starts_with("/images/") {return axum::response::IntoResponse::into_response(([("content-type","image/jpeg")],b"poster".to_vec()));}
         let data=match path {
-            "/search/movie"=>json!({"results":[{"id":42,"title":"Example Movie","release_date":"2020-01-01","overview":"Movie description","genre_ids":[18],"vote_average":8.0,"poster_path":"/movie.jpg","backdrop_path":"/movie-wide.jpg"}]}),
+            "/search/movie"=>json!({"results":[{"id":42,"title":"Canonical Movie Title","release_date":"2020-01-01","overview":"Movie description","genre_ids":[18],"vote_average":8.0,"poster_path":"/movie.jpg","backdrop_path":"/movie-wide.jpg"}]}),
+            "/movie/42/alternative_titles"=>json!({"id":42,"titles":[{"title":"Example: Movie"}]}),
             "/genre/movie/list"=>json!({"genres":[{"id":18,"name":"Drama"}]}),
             "/search/tv"=>json!({"results":[{"id":100,"name":"Example Show","first_air_date":"2021-01-01"}]}),
             "/tv/100"=>json!({"id":100,"name":"Example Show","first_air_date":"2021-01-01","overview":"Series description","genres":[{"id":18,"name":"Drama"}],"poster_path":"/show.jpg","backdrop_path":"/show-wide.jpg",
@@ -1982,6 +1983,7 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
     assert_eq!(movies["Items"][0]["Id"], movie);
     let movie_data = s.call("GET", &format!("/Items/{movie}"), None).await.1;
     assert_eq!(movie_data["TmdbId"], "42");
+    assert_eq!(movie_data["Name"], "Canonical Movie Title");
     assert_eq!(movie_data["Genres"], json!(["Drama"]));
     assert!(
         s.state
