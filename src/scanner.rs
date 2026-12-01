@@ -471,6 +471,13 @@ fn clean_series_name(name: &str) -> String {
 }
 
 fn parse_season_folder(name: &str) -> Option<u32> {
+    static MINISERIES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^mini[\s._-]*series(?:[\s._-]+[0-9]{4}|[\s._-]*\([0-9]{4}\))?$")
+            .unwrap()
+    });
+    if MINISERIES.is_match(name.trim()) {
+        return Some(1);
+    }
     static SEASON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)^(?:specials?|0{1,2}|(?:season|series|s)[\s._-]*([0-9]{1,3}))$").unwrap()
     });
@@ -484,7 +491,7 @@ fn parse_season_folder(name: &str) -> Option<u32> {
 fn parse_episode_number(name: &str) -> Option<u32> {
     static EPISODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)(?:^([0-9]{1,3})|(?:^|[\s._\-\[(])(?:episode|ep|e)[\s._-]*([0-9]{1,3}))(?:$|[\s._\-\])])",
+            r"(?i)(?:^([0-9]{1,3})|(?:^|[\s._\-\[(])(?:episode|ep|e|part|pt)[\s._-]*([0-9]{1,3}))(?:$|[\s._\-\])])",
         ).unwrap()
     });
     let captures = EPISODE.captures(name.trim())?;
@@ -773,6 +780,9 @@ mod tests {
             ("Sample Show", "Season 0", "S00E01.mkv", 0, 1),
             ("Bonus Show", "00", "01.mkv", 0, 1),
             ("Final Show", "Specials", "Extra - Ep.02.mkv", 0, 2),
+            ("Example Miniseries", "Miniseries (1998)", "Part 1.mp4", 1, 1),
+            ("Example Drama", "Mini-Series", "Pt.02.1080p.mkv", 1, 2),
+            ("Example Drama", "Miniseries.2001", "S02E03.mkv", 2, 3),
         ] {
             let path = root.join(series).join(folder).join(file);
             let result = detect_episode_hierarchy(root, &path).unwrap();
