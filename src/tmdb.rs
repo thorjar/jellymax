@@ -426,24 +426,26 @@ fn normalize_title(value: &str) -> String {
     value.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-async fn match_movie_alias(
+async fn match_alternate_title(
     state: &AppState,
     hits: &[SearchHit],
     title: &str,
     year: Option<i64>,
+    endpoint: (&str, &str),
 ) -> Result<Option<SearchHit>> {
+    let (kind, results_key) = endpoint;
     let key = state.provider_key("tmdb").ok_or_else(|| Error::bad("TMDb is not configured"))?;
     let normalized = normalize_title(title);
     let mut matched = None;
     for hit in hits.iter().filter(|hit| year.is_none() || hit.release_year() == year).take(4) {
-        let url = format!("{}/movie/{}/alternative_titles?api_key={}", state.tmdb.api_base, hit.id, percent_encode(&key));
+        let url = format!("{}/{kind}/{}/alternative_titles?api_key={}", state.tmdb.api_base, hit.id, percent_encode(&key));
         let body = curl_text(&url).await.ok_or_else(|| {
             Error(StatusCode::BAD_GATEWAY, "TMDb alternate title request failed".into())
         })?;
         let response: Value = serde_json::from_str(&body).map_err(|_| {
             Error(StatusCode::BAD_GATEWAY, "Malformed TMDb alternate titles".into())
         })?;
-        if response["titles"].as_array().into_iter().flatten().any(|alias| {
+        if response[results_key].as_array().into_iter().flatten().any(|alias| {
             alias["title"].as_str().is_some_and(|value| normalize_title(value) == normalized)
         }) {
             if matched.is_some() {
@@ -832,11 +834,15 @@ pub(crate) async fn aired_season_counts(state: &AppState, name: &str) -> Result<
 
 async fn match_series(state: &AppState, name: &str) -> Result<Option<SearchHit>> {
     let (title, year) = media_title(name);
-    let mut hits = search_tv(state, &title).await?;
+    match_series_title(state, &title, year).await
+}
+
+async fn match_series_title(state: &AppState, title: &str, year: Option<i64>) -> Result<Option<SearchHit>> {
+    let mut hits = search_tv(state, title).await?;
     if let Some(year) = year {
         hits.retain(|hit| hit.release_year() == Some(year));
     }
-    if let Some(hit) = best_match(&hits, &title, year) {
+    if let Some(hit) = best_match(&hits, title, year) {
         return Ok(Some(hit));
     }
     if let Some((base, suffix)) = title.rsplit_once(' ')
@@ -845,12 +851,18 @@ async fn match_series(state: &AppState, name: &str) -> Result<Option<SearchHit>>
     {
         let mut hits = search_tv(state, base).await?;
         hits.retain(|hit| hit.release_year() == year);
-        return Ok(best_match(&hits, base, year));
+        if let Some(hit) = best_match(&hits, base, year) {
+            return Ok(Some(hit));
+        }
     }
-    Ok(None)
+    match_alternate_title(state, &hits, title, year, ("tv", "results")).await
 }
 
 pub async fn enrich_series(state: &AppState, item: &str) -> Result<bool> {
+    enrich_series_with_hint(state, item, None).await
+}
+
+async fn enrich_series_with_hint(state: &AppState, item: &str, episode_name: Option<&str>) -> Result<bool> {
     let name = state
         .db
         .call({
@@ -867,7 +879,17 @@ pub async fn enrich_series(state: &AppState, item: &str) -> Result<bool> {
     let provider = if let Some(provider) = provider_id(state, item).await? {
         provider
     } else {
-        let Some(hit) = match_series(state, &name).await? else {
+        let (title, year) = media_title(&name);
+        let mut hit = match_series_title(state, &title, year).await?;
+        if hit.is_none()
+            && let Some(reference) = episode_name.and_then(parse_episode)
+        {
+            let (fallback, fallback_year) = media_title(&reference.show);
+            if normalize_title(&fallback) != normalize_title(&title) {
+                hit = match_series_title(state, &fallback, year.or(fallback_year)).await?;
+            }
+        }
+        let Some(hit) = hit else {
             return Ok(false);
         };
         hit.id.to_string()
@@ -875,6 +897,10 @@ pub async fn enrich_series(state: &AppState, item: &str) -> Result<bool> {
     store_tv(state, item, tv_details(state, &provider).await?).await
 }
 pub async fn enrich_season(state: &AppState, item: &str) -> Result<bool> {
+    enrich_season_with_hint(state, item, None).await
+}
+
+async fn enrich_season_with_hint(state: &AppState, item: &str, episode_name: Option<&str>) -> Result<bool> {
     let (series, number) = state
         .db
         .call({
@@ -889,7 +915,7 @@ pub async fn enrich_season(state: &AppState, item: &str) -> Result<bool> {
         })
         .await?;
     if provider_id(state, &series).await?.is_none()
-        && !enrich_series(state, &series)
+        && !enrich_series_with_hint(state, &series, episode_name)
             .await
             .map_err(|Error(status, message)| Error(status, format!("Series {series}: {message}")))?
     {
@@ -905,7 +931,7 @@ pub async fn enrich_season(state: &AppState, item: &str) -> Result<bool> {
     )
     .await
 }
-pub async fn enrich_tv_parents(state: &AppState, season: &str) -> Result<bool> {
+async fn enrich_tv_parents(state: &AppState, season: &str, episode_name: Option<&str>) -> Result<bool> {
     let season_key = season.to_owned();
     let (series, path, year, provider) = state.db.call(move |c| {
         Ok(c.query_row(
@@ -939,7 +965,7 @@ pub async fn enrich_tv_parents(state: &AppState, season: &str) -> Result<bool> {
         }
     }
     if provider_id(state, season).await?.is_none() {
-        if let Err(error) = enrich_season(state, season).await {
+        if let Err(error) = enrich_season_with_hint(state, season, episode_name).await {
             if !corrected {
                 return Err(error);
             }
@@ -948,19 +974,19 @@ pub async fn enrich_tv_parents(state: &AppState, season: &str) -> Result<bool> {
     }
     Ok(corrected)
 }
-pub async fn enrich_episode(state: &AppState, item: &str, _raw_name: &str) -> Result<bool> {
-    fetch_episode_metadata(state, item, true).await
+pub async fn enrich_episode(state: &AppState, item: &str, raw_name: &str) -> Result<bool> {
+    fetch_episode_metadata(state, item, Some(raw_name)).await
 }
 
-async fn fetch_episode_metadata(state: &AppState, item: &str, fetch_parents: bool) -> Result<bool> {
+async fn fetch_episode_metadata(state: &AppState, item: &str, episode_name: Option<&str>) -> Result<bool> {
     let reference = state.db.call({let item=item.to_owned();move |c| Ok(c.query_row(
         "SELECT e.parent_id,e.index_number,e.parent_index_number,s.parent_id FROM items e JOIN items s ON s.id=e.parent_id WHERE e.id=?1",[item],
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?))).optional()?)}).await?;
     let Some((season, episode, number, series)) = reference else {
         return Ok(false);
     };
-    if fetch_parents {
-        enrich_tv_parents(state, &season).await?;
+    if episode_name.is_some() {
+        enrich_tv_parents(state, &season, episode_name).await?;
     }
     let Some(provider) = provider_id(state, &series).await? else {
         return Ok(false);
@@ -989,7 +1015,7 @@ pub(crate) async fn enrich_scan_item(
     let mut failures = 0;
     let mut corrected = false;
     if let Some(season_id) = season {
-        match enrich_tv_parents(state, season_id).await {
+        match enrich_tv_parents(state, season_id, Some(name)).await {
             Ok(changed) => corrected = changed,
             Err(error) => {
                 tracing::warn!(%season_id, episode = %name, status = %error.0, %error,
@@ -1001,7 +1027,7 @@ pub(crate) async fn enrich_scan_item(
     if needs_metadata || corrected {
         let result = match kind {
             "Movie" => enrich_movie(state, id, name).await,
-            "Episode" => fetch_episode_metadata(state, id, false).await.map(|_| ()),
+            "Episode" => fetch_episode_metadata(state, id, None).await.map(|_| ()),
             _ => Ok(()),
         };
         if let Err(error) = result {
@@ -1038,7 +1064,7 @@ async fn match_and_apply(
         }
     }
     if matched.is_none() {
-        matched = match_movie_alias(state, &hits, &title, year).await?;
+        matched = match_alternate_title(state, &hits, &title, year, ("movie", "titles")).await?;
     }
     let Some(hit) = matched else {
         tracing::info!(item = %item_id, title = %title, "No TMDb match found");
