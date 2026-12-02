@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { api, getToken, resolveUrl } from "../api/client";
+import { useAuth } from "../auth/AuthContext";
 import type { Item, MediaSegment, MediaSource, MediaStream } from "../api/types";
 import { TICKS_PER_SECOND, formatSeconds, ticksToSeconds } from "../lib/format";
 import { Spinner } from "./Spinner";
@@ -16,7 +17,51 @@ interface PlayerProps {
   onPictureInPictureChange?: (active: boolean) => void;
 }
 
+function trackPreference(track: MediaStream) {
+  const title = (track.Title || track.DisplayTitle || "").toLowerCase();
+  return {
+    language: (track.Language || "").toLowerCase(),
+    role: track.IsForced || /\bforced\b/.test(title) ? "forced"
+      : /\bcommentary\b/.test(title) ? "commentary"
+      : /\b(?:sdh|hearing impaired|closed captions)\b/.test(title) ? "sdh"
+      : /\b(?:audio description|descriptive)\b/.test(title) ? "description" : "main",
+    title: (track.Title || "").toLowerCase(),
+  };
+}
+
+type TrackPreference = ReturnType<typeof trackPreference>;
+type SeriesTracks = { audio?: TrackPreference; subtitle?: TrackPreference | null };
+
+function readSeriesTracks(key?: string): SeriesTracks {
+  try { return key ? JSON.parse(localStorage.getItem(key) || "{}") || {} : {}; }
+  catch { return {}; }
+}
+
+function preferredTrack(tracks: MediaStream[], preference?: TrackPreference | null) {
+  if (!preference || (!preference.language && !preference.title)) return undefined;
+  const matches = tracks.filter(track => {
+    const option = trackPreference(track);
+    return option.language === preference.language && option.role === preference.role;
+  });
+  return matches.find(track => preference.title && trackPreference(track).title === preference.title)
+    ?? (preference.language && matches.length === 1 ? matches[0] : undefined);
+}
+
 export function Player({ item, onItemChange, onPictureInPictureChange }: PlayerProps) {
+  const { user } = useAuth();
+  const seriesKey = item.Type === "Episode" && item.SeriesId && user?.Id
+    ? `jellymax:series-tracks:${JSON.stringify([user.Id, item.SeriesId])}` : undefined;
+  function rememberTracks(update: SeriesTracks) {
+    if (!seriesKey) return;
+    try {
+      localStorage.setItem(seriesKey, JSON.stringify({ ...readSeriesTracks(seriesKey), ...update }));
+    } catch { /* Playback still works when storage is unavailable. */ }
+  }
+  function selectSavedSubtitle(subtitle: SavedSubtitle) {
+    rememberTracks({ subtitle: trackPreference({ Language: subtitle.language }) });
+    setSelectedSubtitle(subtitle.id);
+    setSubtitleMenuOpen(false);
+  }
   const [source, setSource] = useState<MediaSource | null>(null);
   const [playbackUrl, setPlaybackUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -117,6 +162,7 @@ export function Player({ item, onItemChange, onPictureInPictureChange }: PlayerP
     pausedPositionRef.current = null;
     setCurrentTime(ticksToSeconds(item.UserData?.Played ? 0 : item.UserData?.PlaybackPositionTicks));
     setDuration(0);
+    setSubtitleWindowStart(Math.floor(ticksToSeconds(item.UserData?.Played ? 0 : item.UserData?.PlaybackPositionTicks) / 45) * 45);
     setSubtitleSearchOpen(false);
     setSubtitleResults([]);
     setSubtitleUrl(null);
@@ -155,14 +201,34 @@ export function Player({ item, onItemChange, onPictureInPictureChange }: PlayerP
         : !mediaSource.SupportsDirectPlay && mediaSource.TranscodingUrl
           ? mediaSource.TranscodingUrl
           : mediaSource.DirectStreamUrl;
+      const preferences = readSeriesTracks(seriesKey);
+      const audio = mediaSource.MediaStreams.filter(stream => stream.Type === "Audio" && stream.Index != null);
+      const defaultAudio = audio[0]?.Index ?? null;
+      const preferredAudio = preferredTrack(audio, preferences.audio)?.Index;
+      const audioUrl = preferredAudio != null && preferredAudio !== defaultAudio
+        ? mediaSource.AudioTrackUrls?.[String(preferredAudio)] : undefined;
+      const subtitle = preferredTrack(
+        mediaSource.MediaStreams.filter(stream => stream.Type === "Subtitle" && stream.Index != null && stream.DeliveryUrl),
+        preferences.subtitle,
+      );
       setSource(mediaSource);
-      setSelectedAudio(mediaSource.MediaStreams.find((stream) => stream.Type === "Audio")?.Index ?? null);
-      setPlaybackUrl(selected);
+      setSelectedAudio(audioUrl ? preferredAudio! : defaultAudio);
+      setSelectedSubtitle(subtitle?.Index ?? null);
+      setPlaybackUrl(audioUrl || selected);
     }).catch((reason) => {
       if (!cancelled) setError(reason instanceof Error ? reason.message : String(reason));
     });
     return () => { cancelled = true; };
-  }, [item.Id, isAudio]);
+  }, [item.Id, isAudio, seriesKey]);
+
+  useEffect(() => {
+    if (!source) return;
+    const preference = readSeriesTracks(seriesKey).subtitle;
+    if (!preference?.language || preference.role !== "main") return;
+    const matches = savedSubtitles.filter(saved =>
+      saved.itemId === item.Id && saved.language.toLowerCase() === preference.language);
+    if (matches.length === 1) setSelectedSubtitle(current => current ?? matches[0].id);
+  }, [item.Id, savedSubtitles, seriesKey, source]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -374,8 +440,7 @@ export function Player({ item, onItemChange, onPictureInPictureChange }: PlayerP
       const saved: SavedSubtitle = { id: crypto.randomUUID(), itemId: item.Id, name: file.name, language, vtt };
       await saveSubtitle(saved);
       setSavedSubtitles((current) => [...current, saved]);
-      setSelectedSubtitle(saved.id);
-      setSubtitleMenuOpen(false);
+      selectSavedSubtitle(saved);
       setSubtitleError(null);
     } catch (reason) { setSubtitleError(reason instanceof Error ? reason.message : "Could not import subtitle file."); }
   }
@@ -400,7 +465,7 @@ export function Player({ item, onItemChange, onPictureInPictureChange }: PlayerP
         name: result.FileName, language: result.Language, vtt };
       await saveSubtitle(saved);
       setSavedSubtitles((current) => [...current, saved]);
-      setSelectedSubtitle(saved.id);
+      selectSavedSubtitle(saved);
       setSubtitleSearchOpen(false);
       setSubtitleMenuOpen(false);
     } catch (reason) { setSubtitleSearchError(reason instanceof Error ? reason.message : "Subtitle download failed."); }
@@ -449,9 +514,16 @@ export function Player({ item, onItemChange, onPictureInPictureChange }: PlayerP
   }
 
   function selectAudioTrack(index: number) {
-    if (!source || index === selectedAudio) { setAudioMenuOpen(false); return; }
+    if (!source) return;
+    const track = source.MediaStreams.find(stream => stream.Type === "Audio" && stream.Index === index);
+    if (index === selectedAudio) {
+      if (track) rememberTracks({ audio: trackPreference(track) });
+      setAudioMenuOpen(false);
+      return;
+    }
     const url = source.AudioTrackUrls?.[String(index)];
     if (!url) { setPlaybackNotice("This soundtrack is unavailable."); return; }
+    if (track) rememberTracks({ audio: trackPreference(track) });
     const position = mediaRef.current?.currentTime ?? currentTime;
     switchPositionRef.current = position;
     initialPositionAppliedRef.current = false;
@@ -534,10 +606,25 @@ export function Player({ item, onItemChange, onPictureInPictureChange }: PlayerP
     };
   }, [item.Id]);
 
-  if (error) return <div className="rounded-xl border border-danger/40 bg-danger/10 px-4 py-4 text-center" role="alert">
+  function videoFrame(children: ReactNode) {
+    return <div ref={frameRef} className={`jellymax-player-frame ${isWindowsBrowser ? "jellymax-windows-player" : ""} group relative bg-black ${subtitleMenuOpen ? "overflow-visible sm:overflow-hidden" : "overflow-hidden"} ${fullscreen ? "h-screen w-screen rounded-none border-0 shadow-none" : "rounded-xl border border-edge shadow-lg"} ${fullscreen && playing && !controlsVisible && !subtitleMenuOpen && !audioMenuOpen ? "cursor-none" : ""}`}
+      onPointerMove={revealControls} onMouseMove={revealControls}
+      onMouseLeave={() => {
+        if (!fullscreen && playing && !subtitleMenuOpen && !audioMenuOpen) setControlsVisible(false);
+      }}
+      onFocusCapture={revealControls} onContextMenu={(event) => event.preventDefault()}>
+      {children}
+    </div>;
+  }
+
+  const pending = error ? <div className="rounded-xl border border-danger/40 bg-danger/10 px-4 py-4 text-center" role="alert">
     <p className="font-medium">Playback is unavailable for this item.</p><p className="muted mt-1 text-sm">{error}</p>
-  </div>;
-  if (!source || !playbackUrl) return <Spinner label="Preparing playback…" />;
+  </div> : <Spinner label="Preparing playback…" />;
+  if (error || !source || !playbackUrl) {
+    return <div className={`mx-auto ${isAudio ? "max-w-2xl" : "max-w-4xl"}`}>
+      {isAudio ? pending : videoFrame(<div className="grid min-h-24 h-full place-items-center text-white">{pending}</div>)}
+    </div>;
+  }
 
   const subtitles = source.MediaStreams.filter((stream: MediaStream) =>
     stream.Type === "Subtitle" && stream.DeliveryUrl && stream.Index !== undefined);
@@ -639,12 +726,7 @@ export function Player({ item, onItemChange, onPictureInPictureChange }: PlayerP
   return <div className={`mx-auto ${isAudio ? "max-w-2xl" : "max-w-4xl"}`}>
     {isAudio ? <audio {...commonProps} ref={mediaRef as RefObject<HTMLAudioElement>}
       className="w-full rounded-xl border border-edge bg-surface-raised p-3" />
-      : <div ref={frameRef} className={`jellymax-player-frame ${isWindowsBrowser ? "jellymax-windows-player" : ""} group relative bg-black ${subtitleMenuOpen ? "overflow-visible sm:overflow-hidden" : "overflow-hidden"} ${fullscreen ? "h-screen w-screen rounded-none border-0 shadow-none" : "rounded-xl border border-edge shadow-lg"} ${fullscreen && !playerControlsShown ? "cursor-none" : ""}`}
-          onPointerMove={revealControls} onMouseMove={revealControls}
-          onMouseLeave={() => {
-            if (!fullscreen && playing && !subtitleMenuOpen && !audioMenuOpen) setControlsVisible(false);
-          }}
-          onFocusCapture={revealControls} onContextMenu={(event) => event.preventDefault()}>
+      : videoFrame(<>
           <div className={fullscreen ? "contents" : "relative aspect-video w-full"}>
           <video {...commonProps} ref={mediaRef as RefObject<HTMLVideoElement>}
             className="h-full w-full bg-black object-contain cursor-pointer" playsInline
@@ -728,7 +810,7 @@ export function Player({ item, onItemChange, onPictureInPictureChange }: PlayerP
                     {subtitleLoading && <p className="px-3 py-1 text-xs text-white/65">Loading subtitles…</p>}
                     {subtitleError && <p className="px-3 py-1 text-xs text-amber-300" role="status">{subtitleError}</p>}
                     <button type="button" role="menuitemradio" aria-checked={selectedSubtitle === null}
-                      onClick={() => { setSelectedSubtitle(null); setSubtitleMenuOpen(false); }}
+                      onClick={() => { rememberTracks({ subtitle: null }); setSelectedSubtitle(null); setSubtitleMenuOpen(false); }}
                       className="block w-full rounded px-3 py-2 text-left text-sm hover:bg-white/10">Off</button>
                     {subtitles.length === 0 && savedSubtitles.length === 0 && <p className="px-3 py-2 text-xs text-white/70">
                       {unavailableSubtitles.length > 0
@@ -737,7 +819,7 @@ export function Player({ item, onItemChange, onPictureInPictureChange }: PlayerP
                     </p>}
                     {subtitles.map((stream) => <button key={stream.Index} type="button" role="menuitemradio"
                       aria-checked={selectedSubtitle === stream.Index}
-                      onClick={() => { setSubtitleWindowStart(Math.floor((mediaRef.current?.currentTime ?? 0) / 45) * 45); setSelectedSubtitle(stream.Index ?? null); setSubtitleRetry((count) => count + 1); setSubtitleMenuOpen(false); }}
+                      onClick={() => { rememberTracks({ subtitle: trackPreference(stream) }); setSubtitleWindowStart(Math.floor((mediaRef.current?.currentTime ?? 0) / 45) * 45); setSelectedSubtitle(stream.Index ?? null); setSubtitleRetry((count) => count + 1); setSubtitleMenuOpen(false); }}
                       className="block w-full rounded px-3 py-2 text-left text-sm hover:bg-white/10">
                       {stream.Language && stream.Language.toLowerCase() !== "und" ? stream.Language.toUpperCase() : "Unknown language"}{stream.Title ? ` · ${stream.Title}` : ""}{stream.IsDefault ? " · Default" : ""}{stream.IsForced ? " · Forced only" : ""}
                       {" · "}{stream.IsExternal ? "external" : "embedded"}{" "}{stream.Codec?.toUpperCase() ?? "text"}
@@ -745,7 +827,7 @@ export function Player({ item, onItemChange, onPictureInPictureChange }: PlayerP
                     </button>)}
                     {savedSubtitles.map((saved) => <div key={saved.id} className="flex items-center gap-1">
                       <button type="button" role="menuitemradio" aria-checked={selectedSubtitle === saved.id}
-                        onClick={() => { setSelectedSubtitle(saved.id); setSubtitleMenuOpen(false); }}
+                        onClick={() => selectSavedSubtitle(saved)}
                         className="min-w-0 flex-1 truncate rounded px-3 py-2 text-left text-sm hover:bg-white/10"
                         title={saved.name}>{saved.language.toUpperCase()} · {saved.name}</button>
                       <button type="button" aria-label={`Remove ${saved.name}`} className="rounded px-2 py-1 text-xs text-white/60 hover:bg-white/10"
@@ -785,7 +867,7 @@ export function Player({ item, onItemChange, onPictureInPictureChange }: PlayerP
               </div>
             </div>
           </div>
-        </div>}
+        </>)}
     <div className="mt-3 flex flex-wrap items-baseline justify-between gap-2">
       <span className="font-medium">{item.Name}</span><span className="muted text-sm">
         {formatSeconds(currentTime)}{duration > 0 && ` / ${formatSeconds(duration)}`}

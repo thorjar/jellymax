@@ -523,6 +523,18 @@ test("series navigate seasons, ordered episodes, breadcrumbs and next season", a
   await expect(page.getByRole("heading", { name: "Episode Two", exact: true })).toBeVisible();
   await expect(page.getByRole("navigation", { name: "Breadcrumb" }).getByRole("link", { name: "Example Show" })).toBeVisible();
   await expect(page.getByRole("link", { name: "View on TMDb" })).toHaveAttribute("href", "https://www.themoviedb.org/tv/100/season/1/episode/2");
+  const detailUrl = page.url();
+  await page.getByRole("link", { name: "▶ Play", exact: true }).click();
+  await page.getByRole("button", { name: "Fullscreen", exact: true }).click();
+  const fullscreenFrame = await page.locator(".jellymax-player-frame").elementHandle();
+  await page.getByRole("button", { name: "Next episode", exact: true }).click();
+  await expect(page.getByText("S01E10", { exact: true })).toBeAttached();
+  expect(await fullscreenFrame!.evaluate(element => document.fullscreenElement === element)).toBe(true);
+  await page.getByRole("button", { name: "Previous episode", exact: true }).click();
+  await expect(page.getByText("Episode Two", { exact: true })).toBeAttached();
+  expect(await fullscreenFrame!.evaluate(element => document.fullscreenElement === element)).toBe(true);
+  await page.evaluate(() => document.exitFullscreen());
+  await page.goto(detailUrl);
   await page.getByRole("link", { name: /Next\s+Episode/ }).click();
   await expect(page.getByRole("heading", { name: "S01E10", exact: true })).toBeVisible();
   await page.getByRole("link", { name: /Next\s+Episode/ }).click();

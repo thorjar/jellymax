@@ -12,10 +12,13 @@ export function PlayerPage({ id }: { id?: string }) {
   const [pictureInPicture, setPictureInPicture] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const frame = useRef<HTMLDivElement>(null);
-  const activeItem = item && (item.Id === id || (!id && pictureInPicture)) ? item : null;
+  const episodeSwitch = useRef<{ from: string; to: string }>();
+  const switching = id === episodeSwitch.current?.from && item?.Id === episodeSwitch.current?.to;
+  const activeItem = item && (item.Id === id || switching || (!id && pictureInPicture)) ? item : null;
 
   useEffect(() => {
-    if (!id || item?.Id === id) return;
+    if (id === episodeSwitch.current?.to) episodeSwitch.current = undefined;
+    if (!id || switching || item?.Id === id) return;
     let cancelled = false;
     setPictureInPicture(false);
     setError(null);
@@ -30,7 +33,7 @@ export function PlayerPage({ id }: { id?: string }) {
     return () => {
       cancelled = true;
     };
-  }, [id, item?.Id]);
+  }, [id, item?.Id, switching]);
 
   useEffect(() => {
     if (!id && !pictureInPicture) {
@@ -64,6 +67,7 @@ export function PlayerPage({ id }: { id?: string }) {
       <div ref={frame} aria-hidden={!id}
         className={id ? undefined : "pointer-events-none fixed right-full top-0 w-[min(100vw,72rem)]"}>
         {activeItem && !activeItem.IsFolder && <Player item={activeItem} onPictureInPictureChange={setPictureInPicture} onItemChange={(next) => {
+        if (id) episodeSwitch.current = { from: id, to: next.Id };
         setItem(next);
         navigate(`/play/${next.Id}`, { replace: true });
         }} />}
