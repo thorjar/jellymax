@@ -10,9 +10,13 @@ import { toWebVtt } from "../lib/subtitles";
 import { deleteSubtitle, listSavedSubtitles, saveSubtitle, type SavedSubtitle } from "../lib/subtitleLibrary";
 import type { SubtitleSearchResult } from "../api/types";
 
-interface PlayerProps { item: Item; onItemChange?: (item: Item) => void; }
+interface PlayerProps {
+  item: Item;
+  onItemChange?: (item: Item) => void;
+  onPictureInPictureChange?: (active: boolean) => void;
+}
 
-export function Player({ item, onItemChange }: PlayerProps) {
+export function Player({ item, onItemChange, onPictureInPictureChange }: PlayerProps) {
   const [source, setSource] = useState<MediaSource | null>(null);
   const [playbackUrl, setPlaybackUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -204,8 +208,13 @@ export function Player({ item, onItemChange }: PlayerProps) {
   useEffect(() => {
     const video = mediaRef.current;
     if (!(video instanceof HTMLVideoElement)) return;
-    const update = () => setPictureInPicture(document.pictureInPictureElement === video ||
-      (video as HTMLVideoElement & { webkitPresentationMode?: string }).webkitPresentationMode === "picture-in-picture");
+    const update = () => {
+      const active = document.pictureInPictureElement === video ||
+        (video as HTMLVideoElement & { webkitPresentationMode?: string }).webkitPresentationMode === "picture-in-picture";
+      setPictureInPicture(active);
+      onPictureInPictureChange?.(active);
+    };
+    update();
     video.addEventListener("enterpictureinpicture", update);
     video.addEventListener("leavepictureinpicture", update);
     video.addEventListener("webkitpresentationmodechanged", update);
@@ -214,7 +223,7 @@ export function Player({ item, onItemChange }: PlayerProps) {
       video.removeEventListener("leavepictureinpicture", update);
       video.removeEventListener("webkitpresentationmodechanged", update);
     };
-  }, [source]);
+  }, [source, onPictureInPictureChange]);
 
   useEffect(() => {
     const video = mediaRef.current;

@@ -1,10 +1,12 @@
 import { useState, type FormEvent } from "react";
-import { Outlet, useNavigate } from "react-router-dom";
+import { Outlet, useMatch, useNavigate } from "react-router-dom";
+import { PlayerPage } from "../pages/PlayerPage";
 import { Sidebar } from "./Sidebar";
 import { ICONS, Icon } from "./icons";
 
 export function Layout() {
   const navigate = useNavigate();
+  const playback = useMatch("/play/:id");
   const [searchTerm, setSearchTerm] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
 
@@ -55,6 +57,7 @@ export function Layout() {
           </form>
         </header>
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
+          <PlayerPage id={playback?.params.id} />
           <Outlet />
         </main>
       </div>

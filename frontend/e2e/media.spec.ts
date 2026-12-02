@@ -26,6 +26,31 @@ test("movies show stored metadata and play through a scoped ticket", async ({ pa
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
+test("picture-in-picture keeps the same video while browsing", async ({ page }) => {
+  await page.getByRole("navigation", { name: "Jellymax libraries" }).getByRole("link", { name: "Movies" }).click();
+  await page.getByRole("link", { name: /Example Movie/ }).click();
+  await page.getByRole("link", { name: "▶ Play", exact: true }).click();
+  const video = page.locator("video");
+  await expect(video).toHaveAttribute("src", /PlaybackTicket=/);
+  const original = await video.elementHandle();
+  // Simulate the browser's PiP state because the floating window is native UI.
+  await video.evaluate(element => {
+    Object.defineProperty(document, "pictureInPictureElement", { configurable: true, value: element });
+    element.dispatchEvent(new Event("enterpictureinpicture"));
+  });
+  await page.getByRole("link", { name: "Back to item" }).click();
+  await expect(page.getByRole("link", { name: "Return to player" })).toBeVisible();
+  expect(await original!.evaluate(element => element === document.querySelector("video"))).toBe(true);
+  await page.getByRole("link", { name: "Return to player" }).click();
+  expect(await original!.evaluate(element => element === document.querySelector("video"))).toBe(true);
+  await page.getByRole("link", { name: "Back to item" }).click();
+  await video.evaluate(element => {
+    Object.defineProperty(document, "pictureInPictureElement", { configurable: true, value: null });
+    element.dispatchEvent(new Event("leavepictureinpicture"));
+  });
+  await expect(video).toHaveCount(0);
+});
+
 test("fullscreen controls return when Chromium reports pointer movement", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.getByRole("navigation", { name: "Jellymax libraries" }).getByRole("link", { name: "Movies" }).click();

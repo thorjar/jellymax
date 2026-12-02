@@ -1,19 +1,23 @@
-import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import type { Item } from "../api/types";
 import { EpisodeNavigation } from "../components/EpisodeNavigation";
 import { Player } from "../components/Player";
 import { Spinner } from "../components/Spinner";
 
-export function PlayerPage() {
-  const { id = "" } = useParams();
+export function PlayerPage({ id }: { id?: string }) {
+  const navigate = useNavigate();
   const [item, setItem] = useState<Item | null>(null);
+  const [pictureInPicture, setPictureInPicture] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const frame = useRef<HTMLDivElement>(null);
+  const activeItem = item && (item.Id === id || (!id && pictureInPicture)) ? item : null;
 
   useEffect(() => {
+    if (!id || item?.Id === id) return;
     let cancelled = false;
-    setItem(null);
+    setPictureInPicture(false);
     setError(null);
     api
       .getItem(id)
@@ -26,11 +30,21 @@ export function PlayerPage() {
     return () => {
       cancelled = true;
     };
-  }, [id]);
+  }, [id, item?.Id]);
+
+  useEffect(() => {
+    if (!id && !pictureInPicture) {
+      setItem(null);
+      setError(null);
+    }
+    if (frame.current) frame.current.inert = !id;
+  }, [id, pictureInPicture]);
+
+  if (!id && !activeItem) return null;
 
   return (
     <section>
-      <Link to={`/items/${item?.Id ?? id}`} className="mb-4 inline-flex items-center gap-1.5 text-sm
+      {id ? <><Link to={`/items/${activeItem?.Id ?? id}`} className="mb-4 inline-flex items-center gap-1.5 text-sm
         text-ink-muted hover:text-ink">
         ← Back to item
       </Link>
@@ -40,12 +54,20 @@ export function PlayerPage() {
           {error}
         </div>
       )}
-      {!item && !error && <Spinner label="Loading item…" />}
-      {item?.Type === "Episode" && <EpisodeNavigation item={item} playback />}
-      {item && (item.IsFolder ? <Link to={`/items/${item.Id}`}>Browse {item.Name}</Link> : <Player item={item} onItemChange={(next) => {
-        window.history.replaceState(window.history.state, "", `/play/${next.Id}`);
+      {!activeItem && !error && <Spinner label="Loading item…" />}
+      {activeItem?.Type === "Episode" && <EpisodeNavigation item={activeItem} playback />}
+      {activeItem?.IsFolder && <Link to={`/items/${activeItem.Id}`}>Browse {activeItem.Name}</Link>}
+      </> : activeItem && <Link to={`/play/${activeItem.Id}`} className="btn mb-4">
+        Return to player
+      </Link>}
+      {/* Keep the video in the document while the browser owns its PiP window. */}
+      <div ref={frame} aria-hidden={!id}
+        className={id ? undefined : "pointer-events-none fixed right-full top-0 w-[min(100vw,72rem)]"}>
+        {activeItem && !activeItem.IsFolder && <Player item={activeItem} onPictureInPictureChange={setPictureInPicture} onItemChange={(next) => {
         setItem(next);
-      }} />)}
+        navigate(`/play/${next.Id}`, { replace: true });
+        }} />}
+      </div>
     </section>
   );
 }

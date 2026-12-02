@@ -9,7 +9,6 @@ import { ItemDetailPage } from "./pages/ItemDetailPage";
 import { LibraryPage } from "./pages/LibraryPage";
 import { LibrariesPage } from "./pages/LibrariesPage";
 import { LoginPage } from "./pages/LoginPage";
-import { PlayerPage } from "./pages/PlayerPage";
 import { PlaylistDetailPage } from "./pages/PlaylistDetailPage";
 import { PlaylistsPage } from "./pages/PlaylistsPage";
 import { ResumePage } from "./pages/ResumePage";
@@ -34,7 +33,7 @@ export default function App() {
           <Route path="/libraries" element={<LibrariesPage />} />
           <Route path="/library/:id" element={<LibraryPage />} />
           <Route path="/items/:id" element={<ItemDetailPage />} />
-          <Route path="/play/:id" element={<PlayerPage />} />
+          <Route path="/play/:id" element={null} />
           <Route path="/resume" element={<ResumePage />} />
           <Route path="/favorites" element={<FavoritesPage />} />
           <Route path="/search" element={<SearchPage />} />
