@@ -688,7 +688,7 @@ async fn sync_store(state: &AppState, store_id: String) -> Result<usize> {
         };
         let (parent, season, episode) = hierarchy
             .clone()
-            .map(|v| (Some(v.0), Some(v.1), Some(v.2)))
+            .map(|v| (Some(v.0), v.1, v.2))
             .unwrap_or_default();
         let new_id = id();
         let insert_path = object_path.clone();

@@ -271,7 +271,7 @@ async fn scan(state: &AppState) -> Result<()> {
 
             let (parent, season, episode) = hierarchy
                 .clone()
-                .map(|h| (Some(h.0), Some(h.1), Some(h.2)))
+                .map(|h| (Some(h.0), h.1, h.2))
                 .unwrap_or_default();
             let item_id = id();
             let insert_id = item_id.clone();
@@ -463,7 +463,7 @@ pub fn root_identity(metadata: &std::fs::Metadata) -> Option<String> {
 struct EpisodeHierarchy {
     series: String,
     season: u32,
-    episode: u32,
+    episode: Option<u32>,
 }
 
 fn clean_series_name(name: &str) -> String {
@@ -540,7 +540,7 @@ fn detect_episode_hierarchy(
         return Some(EpisodeHierarchy {
             series: directory_series.unwrap_or(reference.show),
             season: reference.season,
-            episode: reference.episode,
+            episode: Some(reference.episode),
         });
     }
 
@@ -552,21 +552,17 @@ fn detect_episode_hierarchy(
             return Some(EpisodeHierarchy {
                 series: series.clone(),
                 season: reference.season,
-                episode: reference.episode,
+                episode: Some(reference.episode),
             });
         }
     }
 
     let titled_number = parse_titled_episode_number(stem);
-    if let (Some(series), Some(season), Some(episode)) = (
-        directory_series,
-        directory_season,
-        parse_episode_number(stem).or_else(|| titled_number.map(|(_, episode)| episode)),
-    ) {
+    if let (Some(series), Some(season)) = (directory_series, directory_season) {
         return Some(EpisodeHierarchy {
             series,
             season,
-            episode,
+            episode: parse_episode_number(stem).or_else(|| titled_number.map(|(_, episode)| episode)),
         });
     }
 
@@ -601,7 +597,7 @@ pub(crate) async fn ensure_hierarchy(
     path: &str,
     generation: &str,
     absolute_orders: &mut AbsoluteOrders,
-) -> Result<Option<(String, u32, u32)>> {
+) -> Result<Option<(String, Option<u32>, Option<u32>)>> {
     let root = std::path::Path::new(root);
     let path = std::path::Path::new(path);
 
@@ -622,14 +618,14 @@ pub(crate) async fn ensure_hierarchy(
             entry.insert(order);
         }
         reference = absolute_episode(&absolute_orders[&key], episode)
-            .map(|(season, episode)| EpisodeHierarchy { series, season, episode });
+            .map(|(season, episode)| EpisodeHierarchy { series, season, episode: Some(episode) });
         if reference.is_none() {
             let file = path.to_string_lossy().into_owned();
             let existing = state.db.call(move |c| {
                 Ok(c.query_row(
                     "SELECT parent_id,parent_index_number,index_number FROM items WHERE path=?1 AND kind='Episode' AND parent_id IS NOT NULL",
                     [file],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?, row.get::<_, u32>(2)?)),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<u32>>(1)?, row.get::<_, Option<u32>>(2)?)),
                 ).optional()?)
             }).await?;
             if let Some((parent, season, episode)) = existing {
@@ -646,7 +642,44 @@ pub(crate) async fn ensure_hierarchy(
             }
         }
     }
-    let Some(reference) = reference else {
+    // Files directly inside a show folder still belong to the show even
+    // when their filenames don't supply an episode number.
+    if reference.is_none()
+        && let Ok(relative) = path.strip_prefix(root)
+        && let Some(folder) = relative.parent()
+        && folder.components().count() == 1
+        && let Some(folder) = folder.to_str()
+        && parse_season_folder(folder).is_none()
+    {
+        let series = clean_series_name(folder);
+        if !series.is_empty() {
+            reference = Some(EpisodeHierarchy { series, season: 1, episode: None });
+        }
+    }
+    let folders: Vec<_> = path.strip_prefix(root).ok()
+        .and_then(|relative| relative.parent())
+        .into_iter()
+        .flat_map(|parent| parent.components())
+        .filter_map(|component| component.as_os_str().to_str())
+        .collect();
+    let (series_key, season, episode, season_name) = if let [show, group, ..] = folders.as_slice()
+        && parse_season_folder(show).is_none()
+        && folders[1..].iter().all(|folder| parse_season_folder(folder).is_none())
+    {
+        (clean_series_name(show), None,
+            reference.as_ref().and_then(|item| item.episode).or_else(|| {
+                path.file_stem().and_then(|stem| stem.to_str()).and_then(parse_episode_number)
+            }),
+            (*group).to_owned())
+    } else if let Some(reference) = reference {
+        let season_name = folders.iter().rev().find(|folder| {
+            parse_season_folder(folder) == Some(reference.season)
+        }).map(|name| (*name).to_owned()).unwrap_or_else(|| {
+            if reference.season == 0 { "Specials".to_owned() }
+            else { format!("Season {}", reference.season) }
+        });
+        (reference.series, Some(reference.season), reference.episode, season_name)
+    } else {
         tracing::debug!(
             path = %path.display(),
             "Could not determine television hierarchy"
@@ -658,16 +691,16 @@ pub(crate) async fn ensure_hierarchy(
     let library = library.to_owned();
     let generation = generation.to_owned();
 
-    let series_name = reference.series;
-    let season = reference.season;
-    let episode = reference.episode;
+    let series_name = folders.first()
+        .filter(|name| clean_series_name(name).eq_ignore_ascii_case(&series_key))
+        .map_or_else(|| series_key.clone(), |name| (*name).to_owned());
 
     let parent = state
         .db
         .call(move |connection| {
             let transaction = connection.transaction()?;
 
-            let series_key = series_name.to_lowercase();
+            let series_key = series_key.to_lowercase();
 
             let series_path = format!(
                 "series://{}/{}",
@@ -693,7 +726,8 @@ pub(crate) async fn ensure_hierarchy(
                 )
                 ON CONFLICT(path)
                 DO UPDATE SET
-                    scan_id = excluded.scan_id",
+                    scan_id = excluded.scan_id,
+                    name = CASE WHEN items.tmdb_id IS NULL THEN excluded.name ELSE items.name END",
                 params![
                     id(),
                     library,
@@ -709,14 +743,9 @@ pub(crate) async fn ensure_hierarchy(
                 |row| row.get(0),
             )?;
 
-            let season_path = format!(
-                "{series_path}/season/{season}"
-            );
-
-            let season_name = if season == 0 {
-                "Specials".to_owned()
-            } else {
-                format!("Season {season}")
+            let season_path = match season {
+                Some(number) => format!("{series_path}/season/{number}"),
+                None => format!("{series_path}/group/{}", hex::encode(season_name.as_bytes())),
             };
 
             transaction.execute(
@@ -741,6 +770,7 @@ pub(crate) async fn ensure_hierarchy(
                 ON CONFLICT(path)
                 DO UPDATE SET
                     scan_id = excluded.scan_id,
+                    name = CASE WHEN items.tmdb_id IS NULL THEN excluded.name ELSE items.name END,
                     parent_id = excluded.parent_id,
                     index_number = excluded.index_number",
                 params![
@@ -791,7 +821,7 @@ mod tests {
         ] {
             let path = root.join(series).join(folder).join(file);
             let result = detect_episode_hierarchy(root, &path).unwrap();
-            assert_eq!((result.series.as_str(), result.season, result.episode), (series, season, episode));
+            assert_eq!((result.series.as_str(), result.season, result.episode), (series, season, Some(episode)));
         }
     }
 
@@ -800,7 +830,8 @@ mod tests {
         let root = std::path::Path::new("/media/tv");
         for file in ["Unknown.mkv", "Extra.1080p.mkv", "2024 Special.mkv", "720p.mkv"] {
             let path = root.join("Example Show").join("Specials").join(file);
-            assert!(detect_episode_hierarchy(root, &path).is_none());
+            let item = detect_episode_hierarchy(root, &path).unwrap();
+            assert_eq!((item.series.as_str(), item.season, item.episode), ("Example Show", 0, None));
         }
         assert_eq!(parse_season_folder("Season 2 of Life"), None);
     }

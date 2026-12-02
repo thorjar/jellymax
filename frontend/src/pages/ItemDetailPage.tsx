@@ -170,7 +170,7 @@ export function ItemDetailPage() {
             to={`/items/${item.SeriesId}`}>{item.SeriesName ?? "Series"}</Link></>}
         {item.Type === "Episode" && <><span aria-hidden="true">›</span>
           <Link className="rounded-md px-2 py-1 transition hover:bg-surface-hover hover:text-ink"
-            to={`/items/${item.ParentId}`}>{item.ParentIndexNumber === 0 ? "Specials" : `Season ${item.ParentIndexNumber}`}</Link></>}
+            to={`/items/${item.ParentId}`}>{item.ParentIndexNumber == null ? "Folder" : item.ParentIndexNumber === 0 ? "Specials" : `Season ${item.ParentIndexNumber}`}</Link></>}
         <span aria-hidden="true">›</span><span className="px-2 py-1 font-medium text-ink">{item.Name}</span>
       </nav>
       {item.Type === "Episode" && <EpisodeNavigation item={item} />}

@@ -919,7 +919,7 @@ async fn enrich_season_with_hint(state: &AppState, item: &str, episode_name: Opt
                 Ok(c.query_row(
                     "SELECT parent_id,index_number FROM items WHERE id=?1",
                     [item],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<u32>>(1)?)),
                 )?)
             }
         })
@@ -931,6 +931,9 @@ async fn enrich_season_with_hint(state: &AppState, item: &str, episode_name: Opt
     {
         return Ok(false);
     }
+    let Some(number) = number else {
+        return Ok(false);
+    };
     let provider = provider_id(state, &series)
         .await?
         .ok_or_else(Error::missing)?;
@@ -1062,8 +1065,16 @@ fn episode_title_key(title: &str) -> String {
 async fn fetch_episode_metadata(state: &AppState, item: &str, episode_name: Option<&str>, catalog: &mut EpisodeCatalog) -> Result<bool> {
     let reference = state.db.call({let item=item.to_owned();move |c| Ok(c.query_row(
         "SELECT e.parent_id,e.index_number,e.parent_index_number,p.id,e.path,p.name FROM items e JOIN items s ON s.id=e.parent_id JOIN items p ON p.id=s.parent_id WHERE e.id=?1",[item],
-        |r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,u32>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?)}).await?;
-    let Some((season, episode, number, series, path, series_name)) = reference else {
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<u32>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?)}).await?;
+    let Some((season, Some(episode), number, series, path, series_name)) = reference else {
+        return Ok(false);
+    };
+    let raw = FsPath::new(&path).file_stem().and_then(|stem| stem.to_str());
+    let Some(number) = number.or_else(|| {
+        let raw = raw?;
+        parse_episode(raw).or_else(|| parse_episode(&format!("{series_name} {raw}")))
+            .map(|reference| reference.season)
+    }) else {
         return Ok(false);
     };
     if episode_name.is_some() {
@@ -1077,7 +1088,6 @@ async fn fetch_episode_metadata(state: &AppState, item: &str, episode_name: Opti
         &format!("{provider}/season/{number}/episode/{episode}"),
     )
     .await;
-    let raw = FsPath::new(&path).file_stem().and_then(|stem| stem.to_str());
     if let Some(title) = raw.and_then(numbered_episode_title) {
         let fallback_season = if episode == 0 { 0 } else { number };
         let key = episode_title_key(&title);

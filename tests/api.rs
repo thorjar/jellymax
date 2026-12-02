@@ -1932,6 +1932,7 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
                 "padding":"x".repeat(1024*1024),
                 "episodes":[{"id":102,"name":"The Second Chapter","episode_number":2}]}),
             "/tv/100/season/0"=>json!({"id":99,"episodes":[{"id":98,"name":"Example Show: A Celebration","episode_number":1}]}),
+            "/tv/100/season/9"=>json!({"status_message":"No season metadata available"}),
             "/tv/100/season/2"=>json!({"id":201,"name":"Season Two","episodes":[
                 {"id":204,"name":"Absolute Episode","episode_number":4},
                 {"id":205,"name":"Colony No. 1 (2)","episode_number":5},
@@ -1954,6 +1955,14 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
     let root = s.dir.path().join("tv");
     let show_folder = root.join("Example Show UK (2021-)");
     std::fs::create_dir_all(&show_folder).unwrap();
+    let local_season = show_folder.join("Season 9");
+    std::fs::create_dir_all(&local_season).unwrap();
+    std::fs::write(local_season.join("Behind the Scenes.mp4"), b"unnumbered").unwrap();
+    for group in ["Christmas Specials", "Behind the Scenes"] {
+        let folder = show_folder.join(group);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("{group} Extra.mp4")), b"extra").unwrap();
+    }
     // The mock returns 404 for episode 1. Keep it indexed and continue enrichment.
     std::fs::write(show_folder.join("Example.Show.S01E01.720p.HVEC.mp4"), b"episode").unwrap();
     std::fs::write(show_folder.join("Example Show S01 E02 720p HVEC.mp4"), b"episode").unwrap();
@@ -1987,7 +1996,7 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
     .unwrap();
     let status = s.scan().await;
     assert_eq!(status["State"], "Completed", "{status}");
-    assert_eq!(status["MetadataFailures"], 1, "{status}");
+    assert_eq!(status["MetadataFailures"], 2, "{status}");
     assert_eq!(status["Removed"], 1, "{status}");
     let movies = s.call("GET", "/Items?IncludeItemTypes=Movie", None).await.1;
     assert_eq!(movies["TotalRecordCount"], 1);
@@ -2013,7 +2022,20 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
         .call("GET", "/Items?IncludeItemTypes=Episode", None)
         .await
         .1;
-    assert_eq!(episodes["TotalRecordCount"], 6);
+    assert_eq!(episodes["TotalRecordCount"], 9);
+    for group in ["Christmas Specials", "Behind the Scenes"] {
+        let extra = episodes["Items"].as_array().unwrap().iter()
+            .find(|item| item["Name"] == format!("{group} Extra")).unwrap();
+        assert!(extra["ParentIndexNumber"].is_null());
+        let parent = extra["ParentId"].as_str().unwrap();
+        let group_item = s.call("GET", &format!("/Items/{parent}"), None).await.1;
+        assert_eq!(group_item["Name"], group);
+        assert_eq!(group_item["SeriesId"], extra["SeriesId"]);
+    }
+    assert!(episodes["Items"].as_array().unwrap().iter().any(|item| {
+        item["Name"] == "Behind the Scenes" && item["ParentIndexNumber"] == 9
+            && item["IndexNumber"].is_null() && item["TmdbId"].is_null()
+    }));
     assert!(episodes["Items"].as_array().unwrap().iter().any(|item| {
         item["IndexNumber"] == 7 && item["ParentIndexNumber"] == 1 && item["TmdbId"] == "206"
     }));
