@@ -991,7 +991,11 @@ pub async fn enrich_episode(state: &AppState, item: &str, raw_name: &str) -> Res
     fetch_episode_metadata(state, item, Some(raw_name), &mut EpisodeCatalog::default()).await
 }
 
-pub(crate) type EpisodeCatalog = std::collections::HashMap<String, Vec<Value>>;
+#[derive(Default)]
+pub(crate) struct EpisodeCatalog {
+    episodes: std::collections::HashMap<String, Vec<Value>>,
+    failed_parents: std::collections::HashSet<String>,
+}
 
 fn episode_part_key(title: &str) -> (String, Option<u32>) {
     static PART: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -1013,14 +1017,20 @@ async fn cross_season_episode(
     series: &str,
     title: &str,
 ) -> Result<Option<Value>> {
-    if !catalog.contains_key(provider) {
+    if !catalog.episodes.contains_key(provider) {
         let details = tv_details(state, provider).await?;
         let Some(seasons) = details["seasons"].as_array() else {
             return Ok(None);
         };
         let mut episodes = Vec::new();
         for season in seasons.iter().filter_map(|season| season["season_number"].as_u64()) {
-            let mut data = tv_details(state, &format!("{provider}/season/{season}")).await?;
+            let mut data = match tv_details(state, &format!("{provider}/season/{season}")).await {
+                Ok(data) => data,
+                Err(error) => {
+                    tracing::warn!(%provider, %season, %error, "Skipping unavailable TMDb season in episode search");
+                    continue;
+                }
+            };
             if let Some(entries) = data["episodes"].as_array_mut() {
                 for mut episode in entries.drain(..) {
                     if let Some(fields) = episode.as_object_mut() {
@@ -1031,11 +1041,11 @@ async fn cross_season_episode(
                 }
             }
         }
-        catalog.insert(provider.to_owned(), episodes);
+        catalog.episodes.insert(provider.to_owned(), episodes);
     }
     let (title, part) = episode_part_key(title);
     let with_series = format!("{}{title}", normalize_title(series));
-    let mut matches = catalog[provider].iter().filter(|episode| {
+    let mut matches = catalog.episodes[provider].iter().filter(|episode| {
         episode["name"].as_str().is_some_and(|name| {
             let (candidate, candidate_part) = episode_part_key(name);
             (candidate == title || candidate == with_series) && candidate_part == part
@@ -1077,8 +1087,13 @@ async fn fetch_episode_metadata(state: &AppState, item: &str, episode_name: Opti
     }) else {
         return Ok(false);
     };
-    if episode_name.is_some() {
-        enrich_tv_parents(state, &season, episode_name).await?;
+    if episode_name.is_some()
+        && let Err(error) = enrich_tv_parents(state, &season, episode_name).await
+    {
+        if provider_id(state, &series).await?.is_none() {
+            return Err(error);
+        }
+        tracing::warn!(season_id = %season, %error, "TMDb parent lookup failed during episode refresh");
     }
     let Some(provider) = provider_id(state, &series).await? else {
         return Ok(false);
@@ -1136,10 +1151,13 @@ pub(crate) async fn enrich_scan_item(
     }
     let mut failures = 0;
     let mut corrected = false;
-    if let Some(season_id) = season {
+    if let Some(season_id) = season
+        && !catalog.failed_parents.contains(season_id)
+    {
         match enrich_tv_parents(state, season_id, Some(name)).await {
             Ok(changed) => corrected = changed,
             Err(error) => {
+                catalog.failed_parents.insert(season_id.to_owned());
                 tracing::warn!(%season_id, episode = %name, status = %error.0, %error,
                     "TMDb series or season lookup failed");
                 failures += 1;

@@ -1927,12 +1927,12 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
             "/search/tv"=>json!({"results":[{"id":100,"name":"Example Show: The Full Series Title","first_air_date":"2021-01-01"}]}),
             "/tv/100/alternative_titles"=>json!({"id":100,"results":[{"title":"Example Show UK"}]}),
             "/tv/100"=>json!({"id":100,"name":"Example Show","first_air_date":"2021-01-01","overview":"Series description","genres":[{"id":18,"name":"Drama"}],"poster_path":"/show.jpg","backdrop_path":"/show-wide.jpg",
-                "seasons":[{"season_number":2,"episode_count":10},{"season_number":0,"episode_count":7},{"season_number":1,"episode_count":180}]}),
+                "seasons":[{"season_number":3,"episode_count":1},{"season_number":2,"episode_count":10},{"season_number":0,"episode_count":7},{"season_number":1,"episode_count":180}]}),
             "/tv/100/season/1"=>json!({"id":101,"name":"Season One","air_date":"2021-01-01","overview":"Season description","poster_path":"/season.jpg",
                 "padding":"x".repeat(1024*1024),
                 "episodes":[{"id":102,"name":"The Second Chapter","episode_number":2}]}),
             "/tv/100/season/0"=>json!({"id":99,"episodes":[{"id":98,"name":"Example Show: A Celebration","episode_number":1}]}),
-            "/tv/100/season/9"=>json!({"status_message":"No season metadata available"}),
+            "/tv/100/season/3"=>json!({"status_message":"No season metadata available"}),
             "/tv/100/season/2"=>json!({"id":201,"name":"Season Two","episodes":[
                 {"id":204,"name":"Absolute Episode","episode_number":4},
                 {"id":205,"name":"Colony No. 1 (2)","episode_number":5},
@@ -1955,9 +1955,10 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
     let root = s.dir.path().join("tv");
     let show_folder = root.join("Example Show UK (2021-)");
     std::fs::create_dir_all(&show_folder).unwrap();
-    let local_season = show_folder.join("Season 9");
+    let local_season = show_folder.join("Season 3");
     std::fs::create_dir_all(&local_season).unwrap();
     std::fs::write(local_season.join("Behind the Scenes.mp4"), b"unnumbered").unwrap();
+    std::fs::write(local_season.join("Making Of.mp4"), b"unnumbered").unwrap();
     for group in ["Christmas Specials", "Behind the Scenes"] {
         let folder = show_folder.join(group);
         std::fs::create_dir_all(&folder).unwrap();
@@ -2022,7 +2023,7 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
         .call("GET", "/Items?IncludeItemTypes=Episode", None)
         .await
         .1;
-    assert_eq!(episodes["TotalRecordCount"], 9);
+    assert_eq!(episodes["TotalRecordCount"], 10);
     for group in ["Christmas Specials", "Behind the Scenes"] {
         let extra = episodes["Items"].as_array().unwrap().iter()
             .find(|item| item["Name"] == format!("{group} Extra")).unwrap();
@@ -2033,7 +2034,7 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
         assert_eq!(group_item["SeriesId"], extra["SeriesId"]);
     }
     assert!(episodes["Items"].as_array().unwrap().iter().any(|item| {
-        item["Name"] == "Behind the Scenes" && item["ParentIndexNumber"] == 9
+        item["Name"] == "Behind the Scenes" && item["ParentIndexNumber"] == 3
             && item["IndexNumber"].is_null() && item["TmdbId"].is_null()
     }));
     assert!(episodes["Items"].as_array().unwrap().iter().any(|item| {
