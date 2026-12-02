@@ -486,11 +486,21 @@ fn parse_season_folder(name: &str) -> Option<u32> {
     static SEASON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)^(?:specials?|0{1,2}|(?:season|series|s)[\s._-]*([0-9]{1,3}))$").unwrap()
     });
-    let captures = SEASON.captures(name.trim())?;
+    let Some(captures) = SEASON.captures(name.trim()) else {
+        return release_season_folder(name).map(|(_, season)| season);
+    };
     match captures.get(1) {
         Some(number) => number.as_str().parse().ok(),
         None => Some(0),
     }
+}
+
+fn release_season_folder(name: &str) -> Option<(&str, u32)> {
+    static RELEASE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?:(.*?)[\s._-]+)?s([0-9]{1,3})(?:$|[\s._\-\[(])").unwrap()
+    });
+    let captures = RELEASE.captures(name.trim())?;
+    Some((captures.get(1).map_or("", |prefix| prefix.as_str()), captures[2].parse().ok()?))
 }
 
 fn parse_episode_number(name: &str) -> Option<u32> {
@@ -525,8 +535,13 @@ fn detect_episode_hierarchy(
     // Prefer the first directory below the library root as the series.
     let directory_series = directories
         .first()
-        .filter(|name| parse_season_folder(name).is_none())
-        .map(|name| clean_series_name(name))
+        .and_then(|name| {
+            if let Some((title, _)) = release_season_folder(name) {
+                Some(clean_series_name(title))
+            } else {
+                (parse_season_folder(name).is_none()).then(|| clean_series_name(name))
+            }
+        })
         .filter(|name| !name.is_empty());
 
     // Find the season directory, if present.
@@ -818,11 +833,16 @@ mod tests {
             ("Example Miniseries", "Miniseries (1998)", "Part 1.mp4", 1, 1),
             ("Example Drama", "Mini-Series", "Pt.02.1080p.mkv", 1, 2),
             ("Example Drama", "Miniseries.2001", "S02E03.mkv", 2, 3),
+            ("Example Show", "Example.Show.S01.COMPLETE.720p.AMZN.WEBRip", "03.mkv", 1, 3),
+            ("Example Show", "Example.Show.S02.COMPLETE.720p.AMZN.WEBRip", "S02E04.mkv", 2, 4),
         ] {
             let path = root.join(series).join(folder).join(file);
             let result = detect_episode_hierarchy(root, &path).unwrap();
             assert_eq!((result.series.as_str(), result.season, result.episode), (series, season, Some(episode)));
         }
+        let path = root.join("Example.Show.S02.COMPLETE.720p.AMZN.WEBRip/03.mkv");
+        let result = detect_episode_hierarchy(root, &path).unwrap();
+        assert_eq!((result.series.as_str(), result.season, result.episode), ("Example Show", 2, Some(3)));
     }
 
     #[test]
@@ -834,5 +854,6 @@ mod tests {
             assert_eq!((item.series.as_str(), item.season, item.episode), ("Example Show", 0, None));
         }
         assert_eq!(parse_season_folder("Season 2 of Life"), None);
+        assert_eq!(parse_season_folder("Example.Show.S02E04"), None);
     }
 }

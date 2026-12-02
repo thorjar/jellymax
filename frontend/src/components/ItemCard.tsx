@@ -45,7 +45,10 @@ export function ItemCard({ item, layout = "poster", onRemove }: ItemCardProps) {
   useEffect(()=>setCurrent(item),[item]);
   useEffect(()=>{if(!menuOpen)return;const close=(event:MouseEvent)=>{if(!menu.current?.contains(event.target as Node))setMenuOpen(false)};document.addEventListener("mousedown",close);return()=>document.removeEventListener("mousedown",close)},[menuOpen]);
   const duration=formatTicks(current.RunTimeTicks),resume=(current.UserData?.PlaybackPositionTicks??0)>0&&!current.UserData?.Played,episode=layout==="episode"||current.Type==="Episode",landscape=layout==="landscape";
-  const episodeLabel=`S${String(current.ParentIndexNumber??0).padStart(2,"0")} · E${String(current.IndexNumber??0).padStart(2,"0")}`;
+  const episodeLabel = [
+    current.ParentIndexNumber == null ? null : `S${String(current.ParentIndexNumber).padStart(2, "0")}`,
+    current.IndexNumber == null ? null : `E${String(current.IndexNumber).padStart(2, "0")}`,
+  ].filter(Boolean).join(" · ") || "Episode";
   const updateUserData=(data:UserData)=>setCurrent(value=>({...value,UserData:data}));
   async function togglePlayed(){if(!user||busy)return;setBusy(true);setError(null);try{const data=await api.setPlayed(user.Id,current.Id,!current.UserData?.Played);updateUserData(data);if(data.Played)onRemove?.(current.Id);setMenuOpen(false)}catch(reason){setError(reason instanceof Error?reason.message:String(reason))}finally{setBusy(false)}}
   async function removeResume(){if(busy)return;setBusy(true);setError(null);try{await api.reportStopped(current.Id,0);updateUserData({PlaybackPositionTicks:0,Played:false,IsFavorite:current.UserData?.IsFavorite??false});onRemove?.(current.Id);setMenuOpen(false)}catch(reason){setError(reason instanceof Error?reason.message:String(reason))}finally{setBusy(false)}}

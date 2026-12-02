@@ -1966,7 +1966,9 @@ async fn tmdb_metadata_and_artwork_survive_rescans_restart_and_refresh() {
     }
     // The mock returns 404 for episode 1. Keep it indexed and continue enrichment.
     std::fs::write(show_folder.join("Example.Show.S01E01.720p.HVEC.mp4"), b"episode").unwrap();
-    std::fs::write(show_folder.join("Example Show S01 E02 720p HVEC.mp4"), b"episode").unwrap();
+    let release_season = show_folder.join("Example.Show.S01.COMPLETE.720p.AMZN.WEBRip");
+    std::fs::create_dir_all(&release_season).unwrap();
+    std::fs::write(release_season.join("02.mp4"), b"episode").unwrap();
     std::fs::write(show_folder.join("Example Show S01E03 The Second Chapter Part2 720p.mp4"), b"split episode").unwrap();
     std::fs::write(show_folder.join("Example Show S01E07 Colony No 1-Part 3 - 2160p HDR.mp4"), b"alternate order").unwrap();
     std::fs::write(show_folder.join("Example Show S01E00 A Celebration.mp4"), b"special").unwrap();
